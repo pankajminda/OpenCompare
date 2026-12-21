@@ -80,10 +80,34 @@ const SHORTCUTS: ShortcutItem[] = [
   {
     id: 'save-export',
     category: 'copy-edit',
-    action: 'Export Patch / Save Output',
-    description: 'Download a unified .patch file from Text Compare or save the merged output file.',
+    action: 'Save Changes to Disk',
+    description: 'Save modified files back to disk in Text Compare or save the merged output in 3-Way Merge.',
     keys: [['Ctrl', 'S']],
     scope: 'Text · 3-Way Merge',
+  },
+  {
+    id: 'undo-edit',
+    category: 'copy-edit',
+    action: 'Undo Edit or Hunk Copy',
+    description: 'Step backward through hunk copies, single-line copies, inline line edits, and replacements.',
+    keys: [['Ctrl', 'Z']],
+    scope: 'Text Compare',
+  },
+  {
+    id: 'redo-edit',
+    category: 'copy-edit',
+    action: 'Redo Edit or Hunk Copy',
+    description: 'Re-apply an undone edit or copy operation in Text Compare.',
+    keys: [['Ctrl', 'Y'], ['Ctrl', 'Shift', 'Z']],
+    scope: 'Text Compare',
+  },
+  {
+    id: 'find-replace',
+    category: 'copy-edit',
+    action: 'Find & Replace',
+    description: 'Open Find & Replace with case-sensitive, regex, and pane scope controls.',
+    keys: [['Ctrl', 'H']],
+    scope: 'Text Compare',
   },
 
   // View & Filters
@@ -128,11 +152,19 @@ const SHORTCUTS: ShortcutItem[] = [
     scope: 'Text · 3-Way Merge',
   },
   {
+    id: 'quick-search',
+    category: 'view',
+    action: 'Quick Filename Search / Find in Diff',
+    description: 'Jump to matching filenames in Folder Compare or search & highlight text matches in Text Compare.',
+    keys: [['Ctrl', 'F']],
+    scope: 'Folder · Text',
+  },
+  {
     id: 'focus-mask-filter',
     category: 'view',
     action: 'Focus File Extension / Name Mask Filter',
     description: 'Jump directly to the Folder Compare mask bar to filter by extension (*.rs, *.toml) or folder.',
-    keys: [['Ctrl', 'F']],
+    keys: [['Alt', 'M']],
     scope: 'Folder Compare',
   },
   {

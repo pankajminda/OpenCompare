@@ -1,11 +1,14 @@
 export interface ParsedTable {
   headers: string[];
   rows: string[][];
+  delimiter?: ',' | '\t';
 }
 
 export interface TableRowDiff {
   key: string;
   status: 'same' | 'modified' | 'left-only' | 'right-only';
+  leftRowIdx: number | null;
+  rightRowIdx: number | null;
   leftCells: string[] | null;
   rightCells: string[] | null;
   cellDiffs: boolean[];
@@ -16,9 +19,9 @@ export function parseCsv(text: string): ParsedTable {
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
     .filter((l) => l.length > 0);
-  if (lines.length === 0) return { headers: [], rows: [] };
+  if (lines.length === 0) return { headers: [], rows: [], delimiter: ',' };
 
-  const delimiter = lines[0].includes('\t') ? '\t' : ',';
+  const delimiter: ',' | '\t' = lines[0].includes('\t') ? '\t' : ',';
 
   const parseLine = (line: string): string[] => {
     const out: string[] = [];
@@ -46,7 +49,37 @@ export function parseCsv(text: string): ParsedTable {
 
   const headers = parseLine(lines[0]);
   const rows = lines.slice(1).map(parseLine);
-  return { headers, rows };
+  return { headers, rows, delimiter };
+}
+
+function escapeCsvCell(value: string, delimiter: string): string {
+  if (
+    value.includes(delimiter) ||
+    value.includes('"') ||
+    value.includes('\n') ||
+    value.includes('\r')
+  ) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+export function serializeCsv(table: ParsedTable, delimiter?: string): string {
+  const sep = delimiter ?? table.delimiter ?? ',';
+  const lines: string[] = [];
+  if (table.headers.length > 0) {
+    lines.push(table.headers.map((h) => escapeCsvCell(h, sep)).join(sep));
+  }
+  for (let i = 0; i < table.rows.length; i++) {
+    const row = table.rows[i];
+    const colLen = Math.max(table.headers.length, row.length);
+    const cells: string[] = [];
+    for (let c = 0; c < colLen; c++) {
+      cells.push(escapeCsvCell(row[c] ?? '', sep));
+    }
+    lines.push(cells.join(sep));
+  }
+  return lines.join('\n') + (lines.length > 0 ? '\n' : '');
 }
 
 export function diffTables(
@@ -57,7 +90,10 @@ export function diffTables(
   numericTolerance: number
 ): { headers: string[]; diffs: TableRowDiff[] } {
   const colCount = Math.max(left.headers.length, right.headers.length);
-  const headers = Array.from({ length: colCount }, (_, i) => left.headers[i] || right.headers[i] || `Col ${i + 1}`);
+  const headers = Array.from(
+    { length: colCount },
+    (_, i) => left.headers[i] || right.headers[i] || `Col ${i + 1}`
+  );
 
   const cellsMatch = (a: string, b: string, colIdx: number): boolean => {
     if (ignoredCols.has(colIdx)) return true;
@@ -84,6 +120,8 @@ export function diffTables(
         diffs.push({
           key: `Row ${i + 1}`,
           status: cellDiffs.some(Boolean) ? 'modified' : 'same',
+          leftRowIdx: i,
+          rightRowIdx: i,
           leftCells: l,
           rightCells: r,
           cellDiffs,
@@ -92,6 +130,8 @@ export function diffTables(
         diffs.push({
           key: `Row ${i + 1}`,
           status: 'left-only',
+          leftRowIdx: i,
+          rightRowIdx: null,
           leftCells: l,
           rightCells: null,
           cellDiffs: headers.map(() => true),
@@ -100,6 +140,8 @@ export function diffTables(
         diffs.push({
           key: `Row ${i + 1}`,
           status: 'right-only',
+          leftRowIdx: null,
+          rightRowIdx: i,
           leftCells: null,
           rightCells: r,
           cellDiffs: headers.map(() => true),
@@ -110,15 +152,15 @@ export function diffTables(
   }
 
   // Key-column alignment (Beyond Compare signature Data Compare behavior)
-  const leftMap = new Map<string, string[]>();
-  const rightMap = new Map<string, string[]>();
+  const leftMap = new Map<string, { idx: number; row: string[] }>();
+  const rightMap = new Map<string, { idx: number; row: string[] }>();
   left.rows.forEach((row, idx) => {
     const k = row[keyColIndex] || `__left_${idx}`;
-    leftMap.set(k, row);
+    leftMap.set(k, { idx, row });
   });
   right.rows.forEach((row, idx) => {
     const k = row[keyColIndex] || `__right_${idx}`;
-    rightMap.set(k, row);
+    rightMap.set(k, { idx, row });
   });
 
   const allKeys = Array.from(new Set([...leftMap.keys(), ...rightMap.keys()])).sort((a, b) =>
@@ -126,31 +168,37 @@ export function diffTables(
   );
 
   for (const key of allKeys) {
-    const l = leftMap.get(key) ?? null;
-    const r = rightMap.get(key) ?? null;
-    if (l && r) {
-      const cellDiffs = headers.map((_, c) => !cellsMatch(l[c] ?? '', r[c] ?? '', c));
+    const lEntry = leftMap.get(key) ?? null;
+    const rEntry = rightMap.get(key) ?? null;
+    if (lEntry && rEntry) {
+      const cellDiffs = headers.map((_, c) => !cellsMatch(lEntry.row[c] ?? '', rEntry.row[c] ?? '', c));
       diffs.push({
         key,
         status: cellDiffs.some(Boolean) ? 'modified' : 'same',
-        leftCells: l,
-        rightCells: r,
+        leftRowIdx: lEntry.idx,
+        rightRowIdx: rEntry.idx,
+        leftCells: lEntry.row,
+        rightCells: rEntry.row,
         cellDiffs,
       });
-    } else if (l) {
+    } else if (lEntry) {
       diffs.push({
         key,
         status: 'left-only',
-        leftCells: l,
+        leftRowIdx: lEntry.idx,
+        rightRowIdx: null,
+        leftCells: lEntry.row,
         rightCells: null,
         cellDiffs: headers.map(() => true),
       });
-    } else if (r) {
+    } else if (rEntry) {
       diffs.push({
         key,
         status: 'right-only',
+        leftRowIdx: null,
+        rightRowIdx: rEntry.idx,
         leftCells: null,
-        rightCells: r,
+        rightCells: rEntry.row,
         cellDiffs: headers.map(() => true),
       });
     }

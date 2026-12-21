@@ -301,19 +301,27 @@ export function compareFilePair(
     return determineNewerOrDiff(left, right, criteria);
   }
 
-  // 2. Binary byte-by-byte comparison
-  if (criteria.contentMode === 'binary' && left.binaryContent && right.binaryContent) {
-    if (left.binaryContent.length === right.binaryContent.length) {
-      let equal = true;
-      for (let i = 0; i < left.binaryContent.length; i++) {
-        if (left.binaryContent[i] !== right.binaryContent[i]) {
-          equal = false;
-          break;
+  // 2. Binary byte-by-byte comparison (or streaming CRC32 + exact size when raw buffers aren't retained in RAM)
+  if (criteria.contentMode === 'binary') {
+    if (left.binaryContent && right.binaryContent) {
+      if (left.binaryContent.length === right.binaryContent.length) {
+        let equal = true;
+        for (let i = 0; i < left.binaryContent.length; i++) {
+          if (left.binaryContent[i] !== right.binaryContent[i]) {
+            equal = false;
+            break;
+          }
         }
+        if (equal) return 'same';
       }
-      if (equal) return 'same';
+      return determineNewerOrDiff(left, right, criteria);
     }
-    return determineNewerOrDiff(left, right, criteria);
+    if (left.crcComputed !== false && right.crcComputed !== false) {
+      if (left.size === right.size && left.crc32 === right.crc32) {
+        return 'same';
+      }
+      return determineNewerOrDiff(left, right, criteria);
+    }
   }
 
   // 3. CRC32 comparison (only when CRC hashes were actually computed for both sides)
@@ -561,7 +569,7 @@ export function compareFolders(
 
     rows.sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      return NAME_COLLATOR.compare(a.name, b.name);
     });
 
     return rows;
@@ -609,6 +617,67 @@ export function filterComparedRows(
     }
   }
   return result;
+}
+
+export type FolderSortKey = 'name' | 'size' | 'modified' | 'status';
+export type FolderSortDir = 'asc' | 'desc';
+
+const STATUS_SORT_RANK: Record<CompareStatus, number> = {
+  diff: 0,
+  'left-newer': 1,
+  'right-newer': 2,
+  'left-orphan': 3,
+  'right-orphan': 4,
+  unimportant: 5,
+  same: 6,
+};
+
+function rowSizeValue(row: ComparedRow): number {
+  const ls = row.left?.kind === 'file' ? row.left.size : -1;
+  const rs = row.right?.kind === 'file' ? row.right.size : -1;
+  return Math.max(ls, rs);
+}
+
+function rowModifiedValue(row: ComparedRow): number {
+  const lm = row.left?.modified ?? -1;
+  const rm = row.right?.modified ?? -1;
+  return Math.max(lm, rm);
+}
+
+export function sortComparedRows(
+  rows: ComparedRow[],
+  sortBy: FolderSortKey = 'name',
+  sortDir: FolderSortDir = 'asc'
+): ComparedRow[] {
+  if (rows.length === 0) return rows;
+  const dir = sortDir === 'desc' ? -1 : 1;
+
+  const sorted = rows.map((row) =>
+    row.kind === 'folder' && row.children.length > 0
+      ? { ...row, children: sortComparedRows(row.children, sortBy, sortDir) }
+      : row
+  );
+
+  sorted.sort((a, b) => {
+    // Keep folders grouped above files inside every directory
+    if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
+
+    let cmp = 0;
+    if (sortBy === 'size') {
+      cmp = rowSizeValue(a) - rowSizeValue(b);
+    } else if (sortBy === 'modified') {
+      cmp = rowModifiedValue(a) - rowModifiedValue(b);
+    } else if (sortBy === 'status') {
+      cmp = STATUS_SORT_RANK[a.status] - STATUS_SORT_RANK[b.status];
+    } else {
+      cmp = NAME_COLLATOR.compare(a.name, b.name);
+    }
+
+    if (cmp !== 0) return cmp * dir;
+    return NAME_COLLATOR.compare(a.name, b.name);
+  });
+
+  return sorted;
 }
 
 export interface FolderStats {

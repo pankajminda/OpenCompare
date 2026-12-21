@@ -378,6 +378,139 @@ export function generateUnifiedPatch(
   return lines.join('\n') + '\n';
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function generateTextHtmlReport(
+  leftName: string,
+  rightName: string,
+  rows: TextDiffRow[]
+): string {
+  let modifiedCount = 0;
+  let leftOnlyCount = 0;
+  let rightOnlyCount = 0;
+  let minorCount = 0;
+  let equalCount = 0;
+
+  const rowHtml: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.status === 'modified') modifiedCount++;
+    else if (r.status === 'left-only') leftOnlyCount++;
+    else if (r.status === 'right-only') rightOnlyCount++;
+    else if (r.status === 'unimportant') minorCount++;
+    else equalCount++;
+
+    let leftContent = escapeHtml(r.leftText);
+    let rightContent = escapeHtml(r.rightText);
+    if (r.status === 'modified') {
+      const cd = diffLineCharacters(r.leftText, r.rightText);
+      leftContent = cd.leftSegments
+        .map((s) =>
+          s.type === 'removed' ? `<mark class="del">${escapeHtml(s.text)}</mark>` : escapeHtml(s.text)
+        )
+        .join('');
+      rightContent = cd.rightSegments
+        .map((s) =>
+          s.type === 'added' ? `<mark class="ins">${escapeHtml(s.text)}</mark>` : escapeHtml(s.text)
+        )
+        .join('');
+    }
+
+    const rowCls =
+      r.status === 'modified'
+        ? 'mod'
+        : r.status === 'left-only'
+          ? 'lonly'
+          : r.status === 'right-only'
+            ? 'ronly'
+            : r.status === 'unimportant'
+              ? 'minor'
+              : 'eq';
+
+    rowHtml.push(
+      `<tr class="${rowCls}"><td class="ln">${r.leftLineNo ?? ''}</td><td class="code l">${leftContent || '&nbsp;'}</td><td class="ln">${r.rightLineNo ?? ''}</td><td class="code r">${rightContent || '&nbsp;'}</td></tr>`
+    );
+  }
+
+  const generatedAt = new Date().toLocaleString();
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Text Diff Report — ${escapeHtml(leftName)} vs ${escapeHtml(rightName)}</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #0f172a; background: #f8fafc; }
+  header { padding: 16px 20px; background: #fff; border-bottom: 1px solid #e2e8f0; }
+  h1 { margin: 0 0 6px; font-size: 16px; font-weight: 700; }
+  .meta { font-size: 12px; color: #475569; display: flex; flex-wrap: wrap; gap: 14px; }
+  .stats { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .badge { padding: 2px 8px; border-radius: 4px; font-weight: 600; }
+  .b-mod { background: #fee2e2; color: #b91c1c; }
+  .b-add { background: #dcfce7; color: #15803d; }
+  .b-del { background: #ede9fe; color: #6d28d9; }
+  .b-min { background: #dbeafe; color: #1d4ed8; }
+  .b-eq { background: #f1f5f9; color: #475569; }
+  main { padding: 16px 20px; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; background: #fff; border: 1px solid #cbd5e1; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; }
+  thead th { text-align: left; padding: 8px 10px; background: #f1f5f9; border-bottom: 1px solid #cbd5e1; font-size: 11px; color: #334155; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td { vertical-align: top; border-bottom: 1px solid #f1f5f9; }
+  td.ln { width: 48px; text-align: right; padding: 1px 8px; color: #94a3b8; background: #f8fafc; border-right: 1px solid #e2e8f0; user-select: none; }
+  td.code { padding: 1px 10px; white-space: pre-wrap; word-break: break-word; }
+  td.code.l { border-right: 1px solid #cbd5e1; }
+  tr.mod td.l, tr.lonly td.l { background: #fef2f2; }
+  tr.mod td.r, tr.ronly td.r { background: #f0fdf4; }
+  tr.lonly td.r, tr.ronly td.l { background: #f8fafc; }
+  tr.minor td.l, tr.minor td.r { background: #eff6ff; }
+  mark.del { background: #fecaca; color: #7f1d1d; border-radius: 2px; }
+  mark.ins { background: #bbf7d0; color: #14532d; border-radius: 2px; }
+  @media print { body { background: #fff; } main { padding: 8px 0; } }
+</style>
+</head>
+<body>
+  <header>
+    <h1>OpenCompare — Side-by-Side Text Diff Report</h1>
+    <div class="meta">
+      <span><strong>Left:</strong> ${escapeHtml(leftName)}</span>
+      <span><strong>Right:</strong> ${escapeHtml(rightName)}</span>
+      <span><strong>Generated:</strong> ${escapeHtml(generatedAt)}</span>
+    </div>
+    <div class="stats">
+      <span class="badge b-mod">${modifiedCount} modified</span>
+      <span class="badge b-del">${leftOnlyCount} left-only</span>
+      <span class="badge b-add">${rightOnlyCount} right-only</span>
+      <span class="badge b-min">${minorCount} minor</span>
+      <span class="badge b-eq">${equalCount} identical (${rows.length} total rows)</span>
+    </div>
+  </header>
+  <main>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:48px">#</th>
+          <th>${escapeHtml(leftName)}</th>
+          <th style="width:48px">#</th>
+          <th>${escapeHtml(rightName)}</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rowHtml.join('\n')}
+      </tbody>
+    </table>
+  </main>
+</body>
+</html>`;
+}
+
 // 3-Way Merge Engine (Base vs Left & Base vs Right)
 export function computeThreeWayMerge(
   baseText: string,

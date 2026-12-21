@@ -11,6 +11,17 @@ export type NodeKind = 'file' | 'folder';
 
 export type FileMediaKind = 'text' | 'table' | 'hex' | 'picture';
 
+export interface BrowserWritableFileHandle {
+  kind: 'file';
+  name: string;
+  getFile(): Promise<File>;
+  createWritable?: () => Promise<{
+    write(data: string | Blob | BufferSource): Promise<void>;
+    close(): Promise<void>;
+  }>;
+  requestPermission?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
+}
+
 export interface VfsFile {
   kind: 'file';
   name: string;
@@ -24,6 +35,7 @@ export interface VfsFile {
   imageDataUrl?: string;
   nativePath?: string;
   browserFile?: File;
+  browserFileHandle?: BrowserWritableFileHandle;
   crcComputed?: boolean;
 }
 
@@ -165,6 +177,8 @@ export interface SavedSession {
   type: SessionType;
   leftLabel: string;
   rightLabel: string;
+  leftNativePath?: string;
+  rightNativePath?: string;
   updatedAt: number;
   notes?: string;
   filters?: FolderSessionFilters;
@@ -176,6 +190,11 @@ export interface OpenTab {
   type: SessionType;
   savedSessionId?: string;
   initialFilters?: FolderSessionFilters;
+  initialLeftNativePath?: string;
+  initialRightNativePath?: string;
+  initialOutputNativePath?: string;
+  initialLeftFileHandle?: BrowserWritableFileHandle;
+  initialRightFileHandle?: BrowserWritableFileHandle;
   initialLeftText?: string;
   initialRightText?: string;
   initialBaseText?: string;

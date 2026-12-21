@@ -9,6 +9,8 @@ export interface SaveSessionPayload {
   type: SessionType;
   leftLabel: string;
   rightLabel: string;
+  leftNativePath?: string;
+  rightNativePath?: string;
   notes?: string;
   filters: FolderSessionFilters;
 }
@@ -20,6 +22,8 @@ interface SaveSessionModalProps {
   defaultName: string;
   leftLabel: string;
   rightLabel: string;
+  leftNativePath?: string;
+  rightNativePath?: string;
   filters: FolderSessionFilters;
   onSave: (payload: SaveSessionPayload) => void;
   onClose: () => void;
@@ -32,6 +36,8 @@ export const SaveSessionModal: React.FC<SaveSessionModalProps> = ({
   defaultName,
   leftLabel,
   rightLabel,
+  leftNativePath,
+  rightNativePath,
   filters,
   onSave,
   onClose,
@@ -87,6 +93,8 @@ export const SaveSessionModal: React.FC<SaveSessionModalProps> = ({
       type: sessionType,
       leftLabel,
       rightLabel,
+      leftNativePath,
+      rightNativePath,
       notes: notes.trim() || undefined,
       filters: savedFilters,
     });
@@ -147,6 +155,22 @@ export const SaveSessionModal: React.FC<SaveSessionModalProps> = ({
               className="w-full rounded border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
+
+          {(leftNativePath || rightNativePath) && (
+            <div className="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="font-semibold text-slate-700 dark:text-slate-200">
+                Saved Base Folder Paths (auto-loaded on desktop)
+              </div>
+              <div className="mt-1 space-y-0.5 font-mono text-slate-600 dark:text-slate-400">
+                <div className="truncate" title={leftNativePath || leftLabel}>
+                  L: {leftNativePath || leftLabel}
+                </div>
+                <div className="truncate" title={rightNativePath || rightLabel}>
+                  R: {rightNativePath || rightLabel}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="rounded border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/60">
             <div className="flex items-center justify-between">

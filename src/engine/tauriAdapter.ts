@@ -32,6 +32,14 @@ export interface NativeSyncOp {
   dst: string;
 }
 
+export interface NativeLaunchArgs {
+  mode: 'none' | 'folder' | 'text' | 'merge';
+  left: string | null;
+  right: string | null;
+  base: string | null;
+  output: string | null;
+}
+
 export function isTauriDesktop(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
 }
@@ -52,6 +60,16 @@ export async function pickNativeFolder(
 ): Promise<string | null> {
   return invokeRustCommand<string | null>('pick_folder', {
     title: title ?? 'Select Folder',
+    initialDir: initialDir ?? null,
+  });
+}
+
+export async function pickNativeFile(
+  title?: string,
+  initialDir?: string
+): Promise<string | null> {
+  return invokeRustCommand<string | null>('pick_file', {
+    title: title ?? 'Select File',
     initialDir: initialDir ?? null,
   });
 }
@@ -120,6 +138,68 @@ export async function deleteNativePath(target: string): Promise<void> {
 
 export async function syncBatchNative(ops: NativeSyncOp[]): Promise<number> {
   return invokeRustCommand<number>('sync_batch_native', { ops });
+}
+
+export async function getNativeLaunchArgs(): Promise<NativeLaunchArgs> {
+  return invokeRustCommand<NativeLaunchArgs>('get_launch_args');
+}
+
+export async function hashNativeFilesBatch(paths: string[]): Promise<(number | null)[]> {
+  return invokeRustCommand<(number | null)[]>('hash_files_batch', { paths });
+}
+
+export interface GitConfigStatus {
+  git_available: boolean;
+  git_version: string | null;
+  exe_path: string;
+  diff_tool: string | null;
+  merge_tool: string | null;
+  difftool_cmd: string | null;
+  mergetool_cmd: string | null;
+}
+
+export async function getNativePathFingerprint(path: string): Promise<string> {
+  return invokeRustCommand<string>('get_path_fingerprint', { path });
+}
+
+export async function getNativeGitConfigStatus(): Promise<GitConfigStatus> {
+  return invokeRustCommand<GitConfigStatus>('get_git_config_status');
+}
+
+export async function configureNativeGitTools(
+  exePath: string,
+  setDefaultDiff = true,
+  setDefaultMerge = true
+): Promise<GitConfigStatus> {
+  return invokeRustCommand<GitConfigStatus>('configure_git_tools', {
+    exePath,
+    setDefaultDiff,
+    setDefaultMerge,
+  });
+}
+
+export async function removeNativeGitTools(): Promise<GitConfigStatus> {
+  return invokeRustCommand<GitConfigStatus>('remove_git_tools');
+}
+
+export async function writeNativeFileBytes(path: string, bytes: Uint8Array): Promise<void> {
+  await invokeRustCommand<void>('write_file_bytes', { path, bytes: Array.from(bytes) });
+}
+
+export async function renameNativePath(src: string, dst: string): Promise<void> {
+  await invokeRustCommand<void>('rename_native_path', { src, dst });
+}
+
+export async function createNativeDir(path: string): Promise<void> {
+  await invokeRustCommand<void>('create_native_dir', { path });
+}
+
+export async function touchNativePath(path: string, modifiedMs: number): Promise<void> {
+  await invokeRustCommand<void>('touch_native_path', { path, modifiedMs });
+}
+
+export async function revealNativeInExplorer(path: string): Promise<void> {
+  await invokeRustCommand<void>('reveal_in_explorer', { path });
 }
 
 export function joinNativePath(basePath: string, relativePath: string): string {

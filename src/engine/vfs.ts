@@ -1,4 +1,12 @@
-import { FileMediaKind, SnapshotPayload, VfsFile, VfsFolder, VfsNode, VfsRoot } from './types';
+import {
+  BrowserWritableFileHandle,
+  FileMediaKind,
+  SnapshotPayload,
+  VfsFile,
+  VfsFolder,
+  VfsNode,
+  VfsRoot,
+} from './types';
 import {
   NativeFileEntry,
   joinNativePath,
@@ -220,6 +228,101 @@ export function sortFolderChildren(folder: VfsFolder): void {
       sortFolderChildren(child);
     }
   }
+}
+
+/**
+ * Immutably patches computed CRC32 hashes onto matching VfsFile nodes in a single O(N) pass,
+ * preserving browser File handles and nativePath references without cloning untouched subtrees.
+ */
+export function patchFolderCrcValues(
+  folder: VfsFolder,
+  crcByPath: Map<string, number>
+): VfsFolder {
+  if (crcByPath.size === 0) return folder;
+  let changed = false;
+  const nextChildren = folder.children.map((child) => {
+    if (child.kind === 'folder') {
+      const updated = patchFolderCrcValues(child, crcByPath);
+      if (updated !== child) changed = true;
+      return updated;
+    }
+    const crc = crcByPath.get(child.path);
+    if (crc !== undefined && (child.crc32 !== crc || child.crcComputed !== true)) {
+      changed = true;
+      return { ...child, crc32: crc, crcComputed: true };
+    }
+    return child;
+  });
+  return changed ? { ...folder, children: nextChildren } : folder;
+}
+
+function rebaseNodePaths(node: VfsNode, newRelPath: string, nativeBase?: string): VfsNode {
+  const name = newRelPath.split('/').pop() || newRelPath;
+  if (node.kind === 'folder') {
+    return {
+      ...node,
+      name,
+      path: newRelPath,
+      children: node.children.map((child) =>
+        rebaseNodePaths(child, `${newRelPath}/${child.name}`, nativeBase)
+      ),
+    };
+  }
+  return {
+    ...node,
+    name,
+    path: newRelPath,
+    nativePath: nativeBase ? joinNativePath(nativeBase, newRelPath) : node.nativePath,
+  };
+}
+
+export function renameNodeAtPath(
+  root: VfsFolder,
+  oldRelativePath: string,
+  newName: string,
+  nativeBase?: string
+): VfsFolder {
+  const cleanName = newName.trim().replace(/[\\/]/g, '');
+  if (!cleanName) return root;
+  const existing = findNodeAtPath(root, oldRelativePath);
+  if (!existing) return root;
+
+  const parts = oldRelativePath.split('/').filter(Boolean);
+  const parentPrefix = parts.slice(0, -1).join('/');
+  const newRelPath = parentPrefix ? `${parentPrefix}/${cleanName}` : cleanName;
+  if (newRelPath === oldRelativePath) return root;
+
+  const withoutOld = deleteNodeAtPath(root, oldRelativePath);
+  const rebased = rebaseNodePaths(cloneVfsNode(existing), newRelPath, nativeBase);
+  return insertNodeAtPath(withoutOld, newRelPath, rebased);
+}
+
+export function createFolderAtPath(root: VfsFolder, relativePath: string): VfsFolder {
+  const cleanRel = relativePath.split('/').filter(Boolean).join('/');
+  if (!cleanRel) return root;
+  const existing = findNodeAtPath(root, cleanRel);
+  if (existing) return root;
+  const name = cleanRel.split('/').pop() || cleanRel;
+  const folderNode: VfsFolder = {
+    kind: 'folder',
+    name,
+    path: cleanRel,
+    modified: Date.now(),
+    children: [],
+  };
+  return insertNodeAtPath(root, cleanRel, folderNode);
+}
+
+export function touchNodeAtPath(
+  root: VfsFolder,
+  relativePath: string,
+  modifiedMs: number
+): VfsFolder {
+  const target = findNodeAtPath(root, relativePath);
+  if (!target) return root;
+  const updated = cloneVfsNode(target);
+  updated.modified = modifiedMs;
+  return insertNodeAtPath(root, relativePath, updated);
 }
 
 export function formatBytes(bytes: number): string {
@@ -473,13 +576,7 @@ export async function buildVfsFromFileList(files: FileList): Promise<VfsRoot> {
 interface FsDirectoryHandleLike {
   kind: 'directory';
   name: string;
-  values(): AsyncIterable<FsDirectoryHandleLike | FsFileHandleLike>;
-}
-
-interface FsFileHandleLike {
-  kind: 'file';
-  name: string;
-  getFile(): Promise<File>;
+  values(): AsyncIterable<FsDirectoryHandleLike | BrowserWritableFileHandle>;
 }
 
 function matchesSimpleExclude(nameLower: string, excludes: string[]): boolean {
@@ -494,13 +591,79 @@ function matchesSimpleExclude(nameLower: string, excludes: string[]): boolean {
   return false;
 }
 
+async function buildVfsFromDirectoryHandle(
+  dirHandle: FsDirectoryHandleLike,
+  excludeFolders: string[] = []
+): Promise<{ vfs: VfsRoot; count: number }> {
+  const cleanExcludes = excludeFolders
+    .map((s) => s.trim().replace(/[\\/]+$/, '').toLowerCase())
+    .filter((s) => s && s !== '*');
+
+  const root: VfsFolder = {
+    kind: 'folder',
+    name: dirHandle.name,
+    path: '',
+    modified: Date.now(),
+    children: [],
+  };
+  let count = 0;
+
+  async function walkDir(handle: FsDirectoryHandleLike, target: VfsFolder, prefix: string): Promise<void> {
+    const subTasks: Promise<void>[] = [];
+    for await (const entry of handle.values()) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === 'directory') {
+        if (cleanExcludes.length > 0 && matchesSimpleExclude(entry.name.toLowerCase(), cleanExcludes)) {
+          continue;
+        }
+        const subFolder: VfsFolder = {
+          kind: 'folder',
+          name: entry.name,
+          path: relPath,
+          modified: Date.now(),
+          children: [],
+        };
+        target.children.push(subFolder);
+        count++;
+        subTasks.push(walkDir(entry, subFolder, relPath));
+      } else {
+        const file = await entry.getFile();
+        target.children.push({
+          kind: 'file',
+          name: file.name,
+          path: relPath,
+          size: file.size,
+          modified: file.lastModified,
+          crc32: 0,
+          crcComputed: false,
+          mediaKind: detectMediaKind(file.name),
+          browserFile: file,
+          browserFileHandle: entry,
+        });
+        count++;
+      }
+    }
+    if (subTasks.length > 0) {
+      await Promise.all(subTasks);
+    }
+  }
+
+  await walkDir(dirHandle, root, '');
+  sortFolderChildren(root);
+
+  return {
+    vfs: {
+      label: dirHandle.name,
+      source: 'local',
+      root,
+    },
+    count,
+  };
+}
+
 /**
  * Browser File System Access API picker (`window.showDirectoryPicker`).
  * Avoids the "Upload X files to this site?" dialog in standalone Chromium browsers.
- * Returns:
- * - VfsRoot if user picked a folder
- * - null if user cancelled
- * - 'fallback' if unsupported or blocked (e.g. cross-origin iframe)
  */
 export async function pickBrowserDirectoryFast(
   excludeFolders: string[] = []
@@ -519,67 +682,201 @@ export async function pickBrowserDirectoryFast(
     if (err instanceof DOMException && err.name === 'AbortError') {
       return null;
     }
-    // SecurityError (cross-origin iframe) or unsupported environment -> fallback
     return 'fallback';
   }
 
+  const { vfs } = await buildVfsFromDirectoryHandle(dirHandle, excludeFolders);
+  return vfs;
+}
+
+/**
+ * Reads a dropped folder from HTML5 Drag & Drop (`DataTransfer`) using either the
+ * modern File System Access API (`getAsFileSystemHandle`) or `webkitGetAsEntry`.
+ */
+export async function buildVfsFromDataTransfer(
+  dataTransfer: DataTransfer,
+  excludeFolders: string[] = []
+): Promise<{ vfs: VfsRoot; count: number } | null> {
+  const items = Array.from(dataTransfer.items ?? []);
+  if (items.length === 0) return null;
+
+  // 1. Modern Chromium File System Access handle (preserves writable handles for direct disk save)
+  for (const item of items) {
+    const withHandle = item as DataTransferItem & {
+      getAsFileSystemHandle?: () => Promise<FsDirectoryHandleLike | BrowserWritableFileHandle | null>;
+    };
+    if (typeof withHandle.getAsFileSystemHandle === 'function') {
+      try {
+        const handle = await withHandle.getAsFileSystemHandle();
+        if (handle && handle.kind === 'directory') {
+          return await buildVfsFromDirectoryHandle(handle, excludeFolders);
+        }
+      } catch {
+        // Fall through to webkitGetAsEntry
+      }
+    }
+  }
+
+  // 2. Standard cross-browser webkitGetAsEntry recursive folder reader
   const cleanExcludes = excludeFolders
     .map((s) => s.trim().replace(/[\\/]+$/, '').toLowerCase())
     .filter((s) => s && s !== '*');
 
-  const root: VfsFolder = {
-    kind: 'folder',
-    name: dirHandle.name,
-    path: '',
-    modified: Date.now(),
-    children: [],
+  type WebkitEntryLike = {
+    isFile: boolean;
+    isDirectory: boolean;
+    name: string;
+    file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+    createReader?: () => {
+      readEntries: (cb: (entries: WebkitEntryLike[]) => void, err?: (e: unknown) => void) => void;
+    };
   };
 
-  async function walkDir(handle: FsDirectoryHandleLike, target: VfsFolder, prefix: string): Promise<void> {
-    const subTasks: Promise<void>[] = [];
-    for await (const entry of handle.values()) {
-      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.kind === 'directory') {
-        if (cleanExcludes.length > 0 && matchesSimpleExclude(entry.name.toLowerCase(), cleanExcludes)) {
-          continue;
-        }
-        const subFolder: VfsFolder = {
-          kind: 'folder',
-          name: entry.name,
-          path: relPath,
-          modified: Date.now(),
-          children: [],
+  for (const item of items) {
+    const withEntry = item as DataTransferItem & {
+      webkitGetAsEntry?: () => WebkitEntryLike | null;
+    };
+    const entry = typeof withEntry.webkitGetAsEntry === 'function' ? withEntry.webkitGetAsEntry() : null;
+    if (!entry || !entry.isDirectory) continue;
+
+    const root: VfsFolder = {
+      kind: 'folder',
+      name: entry.name,
+      path: '',
+      modified: Date.now(),
+      children: [],
+    };
+    let count = 0;
+
+    const readAllEntries = (dirEntry: WebkitEntryLike): Promise<WebkitEntryLike[]> =>
+      new Promise((resolve, reject) => {
+        if (!dirEntry.createReader) return resolve([]);
+        const reader = dirEntry.createReader();
+        const all: WebkitEntryLike[] = [];
+        const nextBatch = () => {
+          reader.readEntries(
+            (batch) => {
+              if (batch.length === 0) resolve(all);
+              else {
+                all.push(...batch);
+                nextBatch();
+              }
+            },
+            (err) => reject(err)
+          );
         };
-        target.children.push(subFolder);
-        subTasks.push(walkDir(entry, subFolder, relPath));
-      } else {
-        const file = await entry.getFile();
-        target.children.push({
-          kind: 'file',
-          name: file.name,
-          path: relPath,
-          size: file.size,
-          modified: file.lastModified,
-          crc32: 0,
-          crcComputed: false,
-          mediaKind: detectMediaKind(file.name),
-          browserFile: file,
-        });
+        nextBatch();
+      });
+
+    const walkEntry = async (dirEntry: WebkitEntryLike, target: VfsFolder, prefix: string): Promise<void> => {
+      const children = await readAllEntries(dirEntry);
+      const subTasks: Promise<void>[] = [];
+      for (const child of children) {
+        const relPath = prefix ? `${prefix}/${child.name}` : child.name;
+        if (child.isDirectory) {
+          if (cleanExcludes.length > 0 && matchesSimpleExclude(child.name.toLowerCase(), cleanExcludes)) {
+            continue;
+          }
+          const subFolder: VfsFolder = {
+            kind: 'folder',
+            name: child.name,
+            path: relPath,
+            modified: Date.now(),
+            children: [],
+          };
+          target.children.push(subFolder);
+          count++;
+          subTasks.push(walkEntry(child, subFolder, relPath));
+        } else if (child.isFile && child.file) {
+          subTasks.push(
+            new Promise<void>((resolve) => {
+              child.file!(
+                (file) => {
+                  target.children.push({
+                    kind: 'file',
+                    name: file.name,
+                    path: relPath,
+                    size: file.size,
+                    modified: file.lastModified,
+                    crc32: 0,
+                    crcComputed: false,
+                    mediaKind: detectMediaKind(file.name),
+                    browserFile: file,
+                  });
+                  count++;
+                  resolve();
+                },
+                () => resolve()
+              );
+            })
+          );
+        }
       }
-    }
-    if (subTasks.length > 0) {
-      await Promise.all(subTasks);
-    }
+      if (subTasks.length > 0) await Promise.all(subTasks);
+    };
+
+    await walkEntry(entry, root, '');
+    sortFolderChildren(root);
+
+    return {
+      vfs: {
+        label: entry.name,
+        source: 'local',
+        root,
+      },
+      count,
+    };
   }
 
-  await walkDir(dirHandle, root, '');
-  sortFolderChildren(root);
+  return null;
+}
 
-  return {
-    label: dirHandle.name,
-    source: 'local',
-    root,
+/**
+ * Picks a single file with a writable browser FileSystemFileHandle (if supported)
+ * so edits in Text Compare can be saved straight back to disk in Chromium browsers.
+ */
+export async function pickBrowserFileWithHandle(): Promise<
+  { name: string; text: string; handle: BrowserWritableFileHandle } | null | 'fallback'
+> {
+  const win = window as unknown as {
+    showOpenFilePicker?: (opts?: { multiple?: boolean }) => Promise<BrowserWritableFileHandle[]>;
   };
+  if (typeof win.showOpenFilePicker !== 'function') {
+    return 'fallback';
+  }
+  try {
+    const [handle] = await win.showOpenFilePicker({ multiple: false });
+    if (!handle) return null;
+    const file = await handle.getFile();
+    const text = await file.text();
+    return { name: file.name, text, handle };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return null;
+    }
+    return 'fallback';
+  }
+}
+
+/**
+ * Writes text directly back to a FileSystemFileHandle on disk (requesting readwrite permission if needed).
+ */
+export async function saveTextToBrowserHandle(
+  handle: BrowserWritableFileHandle,
+  content: string
+): Promise<void> {
+  if (handle.requestPermission) {
+    const perm = await handle.requestPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      throw new Error('Write permission denied by browser');
+    }
+  }
+  if (!handle.createWritable) {
+    throw new Error('Browser does not support direct file writing');
+  }
+  const writable = await handle.createWritable();
+  await writable.write(content);
+  await writable.close();
 }
 
 function bytesToDataUrl(bytes: Uint8Array, filename: string): Promise<string> {

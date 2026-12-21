@@ -18,10 +18,9 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use tauri::ipc::Response;
 
-#[cfg(not(windows))]
-use std::time::UNIX_EPOCH;
 #[cfg(not(windows))]
 use walkdir::WalkDir;
 
@@ -46,6 +45,15 @@ pub struct NativeSyncOp {
     pub kind: String, // "copy" | "delete"
     pub src: Option<String>,
     pub dst: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LaunchArgs {
+    pub mode: String, // "none" | "folder" | "text" | "merge"
+    pub left: Option<String>,
+    pub right: Option<String>,
+    pub base: Option<String>,
+    pub output: Option<String>,
 }
 
 struct ScannedEntry {
@@ -401,6 +409,35 @@ async fn pick_folder(
 }
 
 #[tauri::command]
+async fn pick_file(
+    title: Option<String>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog =
+            rfd::FileDialog::new().set_title(title.unwrap_or_else(|| "Select File".to_string()));
+        if let Some(dir) = initial_dir {
+            let path = PathBuf::from(&dir);
+            let target = if path.is_file() {
+                path.parent().map(|p| p.to_path_buf())
+            } else if path.exists() && path.is_dir() {
+                Some(path)
+            } else {
+                None
+            };
+            if let Some(d) = target {
+                dialog = dialog.set_directory(d);
+            }
+        }
+        dialog.pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
 async fn scan_directory_bin(
     base_path: String,
     include_crc: bool,
@@ -607,18 +644,398 @@ async fn sync_batch_native(ops: Vec<NativeSyncOp>) -> Result<u64, String> {
     .map_err(|e| e.to_string())?
 }
 
+fn normalize_cli_path(raw: &str) -> String {
+    let p = PathBuf::from(raw);
+    let resolved = fs::canonicalize(&p).unwrap_or(p);
+    let s = resolved.to_string_lossy().into_owned();
+    if let Some(stripped) = s.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{}", stripped)
+    } else if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        stripped.to_string()
+    } else {
+        s
+    }
+}
+
+/// Parses positional CLI arguments for Git difftool/mergetool and terminal launch:
+///   opencompare <dirA> <dirB>                -> mode: "folder"
+///   opencompare <fileA> <fileB>              -> mode: "text"
+///   opencompare <left> <right> <base> [out]  -> mode: "merge"
+#[tauri::command]
+fn get_launch_args() -> LaunchArgs {
+    let positional: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.is_empty() && !arg.starts_with('-'))
+        .collect();
+
+    if positional.len() >= 3 {
+        let left = normalize_cli_path(&positional[0]);
+        let right = normalize_cli_path(&positional[1]);
+        let base = normalize_cli_path(&positional[2]);
+        let output = positional.get(3).map(|s| normalize_cli_path(s));
+        return LaunchArgs {
+            mode: "merge".to_string(),
+            left: Some(left),
+            right: Some(right),
+            base: Some(base),
+            output,
+        };
+    }
+
+    if positional.len() >= 2 {
+        let left = normalize_cli_path(&positional[0]);
+        let right = normalize_cli_path(&positional[1]);
+        let left_is_dir = Path::new(&left).is_dir();
+        let right_is_dir = Path::new(&right).is_dir();
+        let mode = if left_is_dir || right_is_dir {
+            "folder"
+        } else {
+            "text"
+        };
+        return LaunchArgs {
+            mode: mode.to_string(),
+            left: Some(left),
+            right: Some(right),
+            base: None,
+            output: None,
+        };
+    }
+
+    LaunchArgs {
+        mode: "none".to_string(),
+        left: None,
+        right: None,
+        base: None,
+        output: None,
+    }
+}
+
+/// Computes streaming CRC32 hashes for a batch of native file paths in parallel via rayon.
+/// Called in chunks by Folder Compare so the UI can show live progress and support Cancel.
+#[tauri::command]
+async fn hash_files_batch(paths: Vec<String>) -> Result<Vec<Option<u32>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .par_iter()
+            .map(|p| compute_crc32(Path::new(p)).ok())
+            .collect::<Vec<Option<u32>>>()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Fast lightweight fingerprint for auto-reload change detection on disk.
+/// Files: "f:{mtime_ms}:{size}"
+/// Directories: "d:{dir_mtime_ms}:{entry_count}:{max_child_mtime_ms}:{total_direct_size}"
+#[tauri::command]
+async fn get_path_fingerprint(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let meta = fs::metadata(p).map_err(|e| e.to_string())?;
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if meta.is_file() {
+            return Ok(format!("f:{}:{}", mtime_ms, meta.len()));
+        }
+        let mut entry_count: u64 = 0;
+        let mut max_child_mtime: u64 = mtime_ms;
+        let mut total_size: u64 = 0;
+        if let Ok(read_dir) = fs::read_dir(p) {
+            for entry in read_dir.flatten() {
+                entry_count += 1;
+                if let Ok(cm) = entry.metadata() {
+                    if !cm.is_dir() {
+                        total_size = total_size.saturating_add(cm.len());
+                    }
+                    if let Ok(t) = cm.modified() {
+                        if let Ok(dur) = t.duration_since(UNIX_EPOCH) {
+                            let ms = dur.as_millis() as u64;
+                            if ms > max_child_mtime {
+                                max_child_mtime = ms;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(format!(
+            "d:{}:{}:{}:{}",
+            mtime_ms, entry_count, max_child_mtime, total_size
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Serialize)]
+pub struct GitConfigStatus {
+    pub git_available: bool,
+    pub git_version: Option<String>,
+    pub exe_path: String,
+    pub diff_tool: Option<String>,
+    pub merge_tool: Option<String>,
+    pub difftool_cmd: Option<String>,
+    pub mergetool_cmd: Option<String>,
+}
+
+fn run_git_command(args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("git exited with status {}", output.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn current_exe_display_path() -> String {
+    match std::env::current_exe() {
+        Ok(path) => normalize_cli_path(&path.to_string_lossy()),
+        Err(_) => "OpenCompare.exe".to_string(),
+    }
+}
+
+fn inspect_git_config_sync() -> GitConfigStatus {
+    let exe_path = current_exe_display_path();
+    let git_version = run_git_command(&["--version"]).ok();
+    let git_available = git_version.is_some();
+
+    if !git_available {
+        return GitConfigStatus {
+            git_available: false,
+            git_version: None,
+            exe_path,
+            diff_tool: None,
+            merge_tool: None,
+            difftool_cmd: None,
+            mergetool_cmd: None,
+        };
+    }
+
+    let get_key = |key: &str| -> Option<String> {
+        run_git_command(&["config", "--global", "--get", key])
+            .ok()
+            .filter(|s| !s.is_empty())
+    };
+
+    GitConfigStatus {
+        git_available: true,
+        git_version,
+        exe_path,
+        diff_tool: get_key("diff.tool"),
+        merge_tool: get_key("merge.tool"),
+        difftool_cmd: get_key("difftool.opencompare.cmd"),
+        mergetool_cmd: get_key("mergetool.opencompare.cmd"),
+    }
+}
+
+#[tauri::command]
+async fn get_git_config_status() -> Result<GitConfigStatus, String> {
+    tauri::async_runtime::spawn_blocking(inspect_git_config_sync)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn configure_git_tools(
+    exe_path: String,
+    set_default_diff: bool,
+    set_default_merge: bool,
+) -> Result<GitConfigStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = exe_path.trim();
+        let resolved_exe = if trimmed.is_empty() {
+            current_exe_display_path()
+        } else {
+            trimmed.to_string()
+        };
+        let normalized = resolved_exe.replace('\\', "/");
+        let diff_cmd = format!("\"{}\" \"$LOCAL\" \"$REMOTE\"", normalized);
+        let merge_cmd = format!(
+            "\"{}\" \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\"",
+            normalized
+        );
+
+        run_git_command(&["config", "--global", "difftool.opencompare.cmd", &diff_cmd])?;
+        run_git_command(&["config", "--global", "difftool.prompt", "false"])?;
+        run_git_command(&[
+            "config",
+            "--global",
+            "mergetool.opencompare.cmd",
+            &merge_cmd,
+        ])?;
+        run_git_command(&[
+            "config",
+            "--global",
+            "mergetool.opencompare.trustExitCode",
+            "true",
+        ])?;
+        run_git_command(&["config", "--global", "mergetool.prompt", "false"])?;
+
+        if set_default_diff {
+            run_git_command(&["config", "--global", "diff.tool", "opencompare"])?;
+        }
+        if set_default_merge {
+            run_git_command(&["config", "--global", "merge.tool", "opencompare"])?;
+        }
+
+        Ok(inspect_git_config_sync())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn remove_git_tools() -> Result<GitConfigStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = inspect_git_config_sync();
+        let _ = run_git_command(&["config", "--global", "--unset", "difftool.opencompare.cmd"]);
+        let _ = run_git_command(&["config", "--global", "--unset", "mergetool.opencompare.cmd"]);
+        let _ = run_git_command(&[
+            "config",
+            "--global",
+            "--unset",
+            "mergetool.opencompare.trustExitCode",
+        ]);
+        if status.diff_tool.as_deref() == Some("opencompare") {
+            let _ = run_git_command(&["config", "--global", "--unset", "diff.tool"]);
+        }
+        if status.merge_tool.as_deref() == Some("opencompare") {
+            let _ = run_git_command(&["config", "--global", "--unset", "merge.tool"]);
+        }
+        Ok(inspect_git_config_sync())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_native_path(src: String, dst: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::rename(&src, &dst).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn create_native_dir(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::create_dir_all(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn touch_native_path(path: String, modified_ms: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_time = UNIX_EPOCH + std::time::Duration::from_millis(modified_ms);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        file.set_modified(target_time).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn write_file_bytes(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dst_path = PathBuf::from(&path);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&dst_path, bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        #[cfg(target_os = "windows")]
+        {
+            let win_path = path.replace('/', "\\");
+            let mut cmd = std::process::Command::new("explorer");
+            if p.is_file() {
+                cmd.arg(format!("/select,{}", win_path));
+            } else {
+                cmd.arg(win_path);
+            }
+            cmd.spawn().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .args(["-R", &path])
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let target_dir = if p.is_file() {
+                p.parent().unwrap_or(&p).to_string_lossy().into_owned()
+            } else {
+                path
+            };
+            std::process::Command::new("xdg-open")
+                .arg(target_dir)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             pick_folder,
+            pick_file,
             scan_directory_bin,
             scan_directory,
             read_file_bytes,
             write_file_text,
+            write_file_bytes,
             diff_text_native,
             sync_copy_file,
             sync_delete_path,
-            sync_batch_native
+            sync_batch_native,
+            get_launch_args,
+            hash_files_batch,
+            get_path_fingerprint,
+            get_git_config_status,
+            configure_git_tools,
+            remove_git_tools,
+            rename_native_path,
+            create_native_dir,
+            touch_native_path,
+            reveal_in_explorer
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenCompare");
