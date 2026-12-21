@@ -1,0 +1,26 @@
+[package]
+name = "opencompare"
+version = "0.1.0"
+description = "OpenCompare — Cross-platform file and folder comparison, synchronization, and 3-way merge workbench."
+authors = ["Pankaj Minda <pankaj.minda@gmail.com>"]
+license = "PolyForm-Noncommercial-1.0.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2.5"
+rayon = "1.10"
+crc32fast = "1.4"
+similar = "2.6"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

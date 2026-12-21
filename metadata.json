@@ -1,0 +1,6 @@
+{
+  "name": "OpenCompare",
+  "description": "Cross-platform file and folder comparison, synchronization, and 3-way merge workbench built for Windows and the web.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default window permissions for OpenCompare",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
