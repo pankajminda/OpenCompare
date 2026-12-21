@@ -103,7 +103,9 @@ fn diff_text_native(
         "patience" => Algorithm::Patience,
         _ => Algorithm::Myers,
     };
-    let diff = TextDiff::configure().algorithm(algo).from_lines(&left, &right);
+    let mut config = TextDiff::configure();
+    config.algorithm(algo);
+    let diff = config.diff_lines(left.as_str(), right.as_str());
     diff.iter_all_changes()
         .map(|change| {
             let tag = match change.tag() {
