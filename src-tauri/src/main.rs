@@ -1,5 +1,5 @@
 // OpenCompare Native Rust Core (Windows / Cross-Platform Tauri v2)
-// Copyright (c) 2026 Pankaj Minda (pankaj.minda@gmail.com)
+// Copyright (c) 2026 Pankaj Minda
 // Licensed under PolyForm Noncommercial License 1.0.0.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]

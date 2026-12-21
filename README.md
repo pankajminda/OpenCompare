@@ -2,7 +2,7 @@
 
 **OpenCompare** is a cross-platform file and folder comparison, synchronization, and 3-way merge workbench inspired by Beyond Compare, built with **React + TypeScript** and a **Rust (Tauri v2)** native core targeting Windows `.exe` / `.msi` installers and the web.
 
-**Original Author:** Pankaj Minda (`pankaj.minda@gmail.com`)
+**Original Author:** Pankaj Minda
 
 ---
 

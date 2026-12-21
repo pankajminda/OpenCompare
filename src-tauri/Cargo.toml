@@ -2,7 +2,7 @@
 name = "opencompare"
 version = "0.1.0"
 description = "OpenCompare — Cross-platform file and folder comparison, synchronization, and 3-way merge workbench."
-authors = ["Pankaj Minda <pankaj.minda@gmail.com>"]
+authors = ["Pankaj Minda"]
 license = "PolyForm-Noncommercial-1.0.0"
 edition = "2021"
 
