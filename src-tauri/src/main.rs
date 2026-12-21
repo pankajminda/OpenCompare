@@ -1,6 +1,12 @@
 // OpenCompare Native Rust Core (Windows / Cross-Platform Tauri v2)
 // Copyright (c) 2026 Pankaj Minda
 // Licensed under PolyForm Noncommercial License 1.0.0.
+//
+// High-performance architecture inspired by RustyFiles & Beyond Compare:
+// - Windows NTFS: direct Win32 FindFirstFileExW + FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH
+//   (skips 8.3 short names, uses large kernel buffers, zero extra stat() syscalls, long-path \\?\ support)
+// - Multi-core parallel directory traversal & parallel batch sync via rayon
+// - Zero-JSON raw binary IPC via tauri::ipc::Response (ArrayBuffer directly in WebView2)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -8,10 +14,15 @@ use crc32fast::Hasher;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, ChangeTag, TextDiff};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use tauri::ipc::Response;
+
+#[cfg(not(windows))]
 use std::time::UNIX_EPOCH;
+#[cfg(not(windows))]
 use walkdir::WalkDir;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,11 +41,27 @@ pub struct NativeDiffLine {
     pub value: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct NativeSyncOp {
+    pub kind: String, // "copy" | "delete"
+    pub src: Option<String>,
+    pub dst: String,
+}
+
+struct ScannedEntry {
+    relative_path: String,
+    full_path: PathBuf,
+    is_dir: bool,
+    size: u64,
+    modified_ms: u64,
+    crc32: Option<u32>,
+}
+
 fn compute_crc32(path: &Path) -> Result<u32, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(65536, file);
     let mut hasher = Hasher::new();
-    let mut buffer = [0u8; 32768];
+    let mut buffer = [0u8; 65536];
     loop {
         let n = reader.read(&mut buffer).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -45,52 +72,410 @@ fn compute_crc32(path: &Path) -> Result<u32, String> {
     Ok(hasher.finalize())
 }
 
-#[tauri::command]
-fn scan_directory(base_path: String, include_crc: bool) -> Result<Vec<NativeFileEntry>, String> {
-    let root = PathBuf::from(&base_path);
+fn matches_exclude_pattern(name_lower: &str, patterns: &[String]) -> bool {
+    for pat in patterns {
+        if pat.contains('*') {
+            let parts: Vec<&str> = pat.split('*').collect();
+            let mut pos = 0usize;
+            let mut matched = true;
+            for (idx, part) in parts.iter().enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                if idx == 0 && !pat.starts_with('*') {
+                    if !name_lower.starts_with(part) {
+                        matched = false;
+                        break;
+                    }
+                    pos = part.len();
+                } else if idx == parts.len() - 1 && !pat.ends_with('*') {
+                    if !name_lower[pos..].ends_with(part) {
+                        matched = false;
+                        break;
+                    }
+                    pos = name_lower.len();
+                } else if let Some(found) = name_lower[pos..].find(part) {
+                    pos += found + part.len();
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        } else if name_lower == pat {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn to_win32_search_wide(dir: &Path) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    let raw = dir.to_string_lossy().replace('/', "\\");
+    let trimmed = raw.trim_end_matches('\\');
+    let prefixed = if trimmed.starts_with("\\\\?\\") {
+        format!("{}\\*", trimmed)
+    } else if let Some(unc) = trimmed.strip_prefix("\\\\") {
+        format!("\\\\?\\UNC\\{}\\*", unc)
+    } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        format!("\\\\?\\{}\\*", trimmed)
+    } else {
+        format!("{}\\*", trimmed)
+    };
+
+    let mut wide: Vec<u16> = OsStr::new(&prefixed).encode_wide().collect();
+    wide.push(0);
+    wide
+}
+
+#[cfg(windows)]
+fn scan_dir_win32_parallel(
+    dir: &Path,
+    rel_prefix: &str,
+    excludes: &[String],
+) -> Vec<ScannedEntry> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+    let search_wide = to_win32_search_wide(dir);
+    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+
+    let handle = unsafe {
+        FindFirstFileExW(
+            search_wide.as_ptr(),
+            FindExInfoBasic,
+            &mut find_data as *mut WIN32_FIND_DATAW as *mut c_void,
+            FindExSearchNameMatch,
+            std::ptr::null_mut() as _,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+
+    let mut local_entries: Vec<ScannedEntry> = Vec::with_capacity(64);
+    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+
+    loop {
+        let name_len = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let name = String::from_utf16_lossy(&find_data.cFileName[..name_len]);
+
+        if name != "." && name != ".." {
+            let attrs = find_data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+            let skip_dir = is_dir
+                && !excludes.is_empty()
+                && matches_exclude_pattern(&name.to_lowercase(), excludes);
+
+            if !skip_dir {
+                let rel_path = if rel_prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}/{}", rel_prefix, name)
+                };
+                let full_path = dir.join(&name);
+
+                let ft = ((find_data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+                    | (find_data.ftLastWriteTime.dwLowDateTime as u64);
+                let modified_ms = ft.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000;
+
+                let size = if is_dir {
+                    0
+                } else {
+                    ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64)
+                };
+
+                if is_dir && !is_reparse {
+                    subdirs.push((full_path.clone(), rel_path.clone()));
+                }
+
+                local_entries.push(ScannedEntry {
+                    relative_path: rel_path,
+                    full_path,
+                    is_dir,
+                    size,
+                    modified_ms,
+                    crc32: None,
+                });
+            }
+        }
+
+        let has_next = unsafe { FindNextFileW(handle, &mut find_data) != 0 };
+        if !has_next {
+            break;
+        }
+    }
+
+    unsafe {
+        FindClose(handle);
+    }
+
+    if !subdirs.is_empty() {
+        let nested: Vec<Vec<ScannedEntry>> = subdirs
+            .par_iter()
+            .map(|(sub_path, sub_rel)| scan_dir_win32_parallel(sub_path, sub_rel, excludes))
+            .collect();
+        let extra: usize = nested.iter().map(|v| v.len()).sum();
+        local_entries.reserve(extra);
+        for chunk in nested {
+            local_entries.extend(chunk);
+        }
+    }
+
+    local_entries
+}
+
+#[cfg(not(windows))]
+fn scan_dir_fallback(root: &Path, excludes: &[String]) -> Vec<ScannedEntry> {
+    let mut entries = Vec::with_capacity(2048);
+    let walker = WalkDir::new(root).min_depth(1).into_iter().filter_entry(|e| {
+        if e.depth() == 0 || excludes.is_empty() || !e.file_type().is_dir() {
+            return true;
+        }
+        let name_lower = e.file_name().to_string_lossy().to_lowercase();
+        !matches_exclude_pattern(&name_lower, excludes)
+    });
+
+    for entry_res in walker {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let rel = match path.strip_prefix(root) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let relative_path = rel.to_string_lossy().replace('\\', "/");
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let is_dir = meta.is_dir();
+
+        entries.push(ScannedEntry {
+            relative_path,
+            full_path: path.to_path_buf(),
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            modified_ms,
+            crc32: None,
+        });
+    }
+    entries
+}
+
+fn run_fast_scan(
+    base_path: &str,
+    include_crc: bool,
+    exclude_folders: Option<Vec<String>>,
+) -> Result<Vec<ScannedEntry>, String> {
+    let root = PathBuf::from(base_path);
     if !root.exists() || !root.is_dir() {
         return Err(format!("Directory does not exist: {}", base_path));
     }
 
-    let raw_paths: Vec<PathBuf> = WalkDir::new(&root)
-        .min_depth(1)
+    let excludes: Vec<String> = exclude_folders
+        .unwrap_or_default()
         .into_iter()
-        .filter_map(|e| e.ok())
-        .map(|e| e.into_path())
+        .map(|s| s.trim().trim_end_matches(&['/', '\\'][..]).to_lowercase())
+        .filter(|s| !s.is_empty() && s != "*")
         .collect();
 
-    let entries: Vec<NativeFileEntry> = raw_paths
-        .par_iter()
-        .filter_map(|path| {
-            let meta = fs::metadata(path).ok()?;
-            let rel = path.strip_prefix(&root).ok()?;
-            let relative_path = rel.to_string_lossy().replace('\\', "/");
-            let name = path.file_name()?.to_string_lossy().to_string();
-            let modified_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let is_dir = meta.is_dir();
-            let crc32 = if include_crc && !is_dir {
-                compute_crc32(path).ok()
-            } else {
-                None
-            };
+    #[cfg(windows)]
+    let mut entries = scan_dir_win32_parallel(&root, "", &excludes);
 
-            Some(NativeFileEntry {
-                relative_path,
-                name,
-                is_dir,
-                size: if is_dir { 0 } else { meta.len() },
-                modified_ms,
-                crc32,
-            })
-        })
-        .collect();
+    #[cfg(not(windows))]
+    let mut entries = scan_dir_fallback(&root, &excludes);
+
+    if include_crc && !entries.is_empty() {
+        entries.par_iter_mut().for_each(|entry| {
+            if !entry.is_dir {
+                entry.crc32 = compute_crc32(&entry.full_path).ok();
+            }
+        });
+    }
 
     Ok(entries)
+}
+
+/// Compact little-endian binary wire format (zero JSON serialization):
+/// Header: u32 count
+/// Per entry:
+///   u8  flags       (bit 0 = is_dir, bit 1 = has_crc)
+///   u64 size
+///   u64 modified_ms
+///   u32 crc32
+///   u16 path_len
+///   [u8; path_len]  UTF-8 relative_path
+fn pack_entries_binary(entries: &[ScannedEntry]) -> Vec<u8> {
+    let approx_bytes = 4 + entries.len() * 56;
+    let mut buf = Vec::with_capacity(approx_bytes);
+    let count = entries.len().min(u32::MAX as usize) as u32;
+    buf.extend_from_slice(&count.to_le_bytes());
+
+    for entry in entries.iter().take(count as usize) {
+        let path_bytes = entry.relative_path.as_bytes();
+        if path_bytes.len() > u16::MAX as usize {
+            continue;
+        }
+        let mut flags = 0u8;
+        if entry.is_dir {
+            flags |= 1;
+        }
+        if entry.crc32.is_some() {
+            flags |= 2;
+        }
+        buf.push(flags);
+        buf.extend_from_slice(&entry.size.to_le_bytes());
+        buf.extend_from_slice(&entry.modified_ms.to_le_bytes());
+        buf.extend_from_slice(&entry.crc32.unwrap_or(0).to_le_bytes());
+        buf.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(path_bytes);
+    }
+    buf
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let mut total_bytes = 0u64;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            total_bytes += copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            total_bytes += fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(total_bytes)
+}
+
+#[tauri::command]
+async fn pick_folder(
+    title: Option<String>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog =
+            rfd::FileDialog::new().set_title(title.unwrap_or_else(|| "Select Folder".to_string()));
+        if let Some(dir) = initial_dir {
+            let path = PathBuf::from(&dir);
+            if path.exists() && path.is_dir() {
+                dialog = dialog.set_directory(path);
+            }
+        }
+        dialog.pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+async fn scan_directory_bin(
+    base_path: String,
+    include_crc: bool,
+    exclude_folders: Option<Vec<String>>,
+) -> Result<Response, String> {
+    let packed = tauri::async_runtime::spawn_blocking(move || {
+        let entries = run_fast_scan(&base_path, include_crc, exclude_folders)?;
+        Ok::<Vec<u8>, String>(pack_entries_binary(&entries))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(Response::new(packed))
+}
+
+#[tauri::command]
+async fn scan_directory(
+    base_path: String,
+    include_crc: bool,
+    exclude_folders: Option<Vec<String>>,
+) -> Result<Vec<NativeFileEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let entries = run_fast_scan(&base_path, include_crc, exclude_folders)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                let name = e
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&e.relative_path)
+                    .to_string();
+                NativeFileEntry {
+                    relative_path: e.relative_path,
+                    name,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    modified_ms: e.modified_ms,
+                    crc32: e.crc32,
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_file_bytes(path: String, max_bytes: Option<u64>) -> Result<Response, String> {
+    let buf = tauri::async_runtime::spawn_blocking(move || {
+        let limit = max_bytes.unwrap_or(20 * 1024 * 1024);
+        let file = File::open(&path).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| e.to_string())?;
+        Ok::<Vec<u8>, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(Response::new(buf))
+}
+
+#[tauri::command]
+async fn write_file_text(path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dst_path = PathBuf::from(&path);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&dst_path, content).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -122,34 +507,118 @@ fn diff_text_native(
 }
 
 #[tauri::command]
-fn sync_copy_file(src: String, dst: String) -> Result<u64, String> {
-    let dst_path = PathBuf::from(&dst);
-    if let Some(parent) = dst_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::copy(&src, &dst_path).map_err(|e| e.to_string())
+async fn sync_copy_file(src: String, dst: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src_path = PathBuf::from(&src);
+        let dst_path = PathBuf::from(&dst);
+        if src_path.is_dir() {
+            return copy_dir_recursive(&src_path, &dst_path);
+        }
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn sync_delete_path(target: String) -> Result<(), String> {
-    let path = PathBuf::from(&target);
-    if !path.exists() {
-        return Ok(());
-    }
-    if path.is_dir() {
-        fs::remove_dir_all(&path).map_err(|e| e.to_string())
-    } else {
-        fs::remove_file(&path).map_err(|e| e.to_string())
-    }
+async fn sync_delete_path(target: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = PathBuf::from(&target);
+        if !path.exists() {
+            return Ok(());
+        }
+        if path.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| e.to_string())
+        } else {
+            fs::remove_file(&path).map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// RustyFiles-style parallel batch sync: creates destination directories once,
+/// then copies & deletes thousands of files concurrently across CPU cores via rayon.
+#[tauri::command]
+async fn sync_batch_native(ops: Vec<NativeSyncOp>) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut copy_ops: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut delete_ops: Vec<PathBuf> = Vec::new();
+        let mut parent_dirs: HashSet<PathBuf> = HashSet::new();
+
+        for op in ops {
+            if op.kind == "copy" {
+                if let Some(src) = op.src {
+                    let dst_path = PathBuf::from(&op.dst);
+                    if let Some(parent) = dst_path.parent() {
+                        parent_dirs.insert(parent.to_path_buf());
+                    }
+                    copy_ops.push((PathBuf::from(src), dst_path));
+                }
+            } else if op.kind == "delete" {
+                delete_ops.push(PathBuf::from(op.dst));
+            }
+        }
+
+        for dir in parent_dirs {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+
+        let copy_results: Vec<Result<u64, String>> = copy_ops
+            .par_iter()
+            .map(|(src, dst)| {
+                if src.is_dir() {
+                    copy_dir_recursive(src, dst)
+                } else {
+                    fs::copy(src, dst).map_err(|e| e.to_string())
+                }
+            })
+            .collect();
+
+        let mut total_bytes = 0u64;
+        for res in copy_results {
+            total_bytes += res?;
+        }
+
+        let delete_results: Vec<Result<(), String>> = delete_ops
+            .par_iter()
+            .map(|target| {
+                if !target.exists() {
+                    return Ok(());
+                }
+                if target.is_dir() {
+                    fs::remove_dir_all(target).map_err(|e| e.to_string())
+                } else {
+                    fs::remove_file(target).map_err(|e| e.to_string())
+                }
+            })
+            .collect();
+
+        for res in delete_results {
+            res?;
+        }
+
+        Ok(total_bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            pick_folder,
+            scan_directory_bin,
             scan_directory,
+            read_file_bytes,
+            write_file_text,
             diff_text_native,
             sync_copy_file,
-            sync_delete_path
+            sync_delete_path,
+            sync_batch_native
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenCompare");

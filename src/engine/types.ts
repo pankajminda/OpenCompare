@@ -22,6 +22,9 @@ export interface VfsFile {
   textContent?: string;
   binaryContent?: Uint8Array;
   imageDataUrl?: string;
+  nativePath?: string;
+  browserFile?: File;
+  crcComputed?: boolean;
 }
 
 export interface VfsFolder {
@@ -38,6 +41,7 @@ export interface VfsRoot {
   label: string;
   source: 'memory' | 'local' | 'snapshot' | 'tauri';
   root: VfsFolder;
+  nativePath?: string;
 }
 
 export interface CompareCriteria {
@@ -83,6 +87,7 @@ export interface ComparedRow {
   status: CompareStatus;
   children: ComparedRow[];
   hasVisibleChildren?: boolean;
+  hasMixedDiffOrphan?: boolean;
 }
 
 export type SyncPreset =

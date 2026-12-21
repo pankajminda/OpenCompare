@@ -22,6 +22,7 @@ import {
   Folder,
   FolderUp,
   Layers,
+  Loader2,
   RotateCcw,
   SlidersHorizontal,
   Trash2,
@@ -34,6 +35,7 @@ import {
   FolderSessionFilters,
   ImportanceRules,
   VfsFile,
+  VfsFolder,
   VfsRoot,
 } from '../engine/types';
 import {
@@ -46,8 +48,10 @@ import {
   filterComparedRows,
   generateFolderHtmlReport,
   hasActiveNameFilters,
+  splitMaskTokens,
 } from '../engine/folderDiff';
 import {
+  buildVfsFromBinaryScan,
   buildVfsFromFileList,
   deleteNodeAtPath,
   downloadTextFile,
@@ -56,8 +60,17 @@ import {
   formatTimestamp,
   insertNodeAtPath,
   parseSnapshot,
+  pickBrowserDirectoryFast,
   serializeSnapshot,
 } from '../engine/vfs';
+import {
+  copyNativePath,
+  deleteNativePath,
+  isTauriDesktop,
+  joinNativePath,
+  pickNativeFolder,
+  scanNativeDirectoryBinary,
+} from '../engine/tauriAdapter';
 import { createSampleFolderPair } from '../engine/sampleData';
 import { RulesModal, SessionSettingsTab } from './RulesModal';
 import { CompactMaskControl, NameFiltersState, extractNameFilters } from './FolderFilterBar';
@@ -87,22 +100,21 @@ const DEFAULT_IMPORTANCE: ImportanceRules = {
   ignoreComments: true,
 };
 
-function hasMixedDiffAndOrphan(rows: ComparedRow[]): boolean {
-  let hasDiff = false;
-  let hasOrphan = false;
-  const walk = (list: ComparedRow[]) => {
-    for (const r of list) {
-      if (r.status === 'diff' || r.status === 'left-newer' || r.status === 'right-newer') {
-        hasDiff = true;
-      } else if (r.status === 'left-orphan' || r.status === 'right-orphan') {
-        hasOrphan = true;
+const ROW_HEIGHT = 28;
+const OVERSCAN_ROWS = 18;
+
+function collectAllFolderPaths(folder: VfsFolder): Set<string> {
+  const paths = new Set<string>();
+  const walk = (node: VfsFolder) => {
+    for (const child of node.children) {
+      if (child.kind === 'folder') {
+        paths.add(child.path);
+        walk(child);
       }
-      if (hasDiff && hasOrphan) return;
-      if (r.kind === 'folder') walk(r.children);
     }
   };
-  walk(rows);
-  return hasDiff && hasOrphan;
+  walk(folder);
+  return paths;
 }
 
 const FolderStatusIcon: React.FC<{
@@ -195,6 +207,11 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
   const [rulesInitialTab, setRulesInitialTab] = useState<SessionSettingsTab>('comparison');
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [scanningSide, setScanningSide] = useState<'left' | 'right' | null>(null);
+  const [leftPathInput, setLeftPathInput] = useState(initialPair.left.label);
+  const [rightPathInput, setRightPathInput] = useState(initialPair.right.label);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
 
   const leftDirInputRef = useRef<HTMLInputElement>(null);
   const rightDirInputRef = useRef<HTMLInputElement>(null);
@@ -202,6 +219,25 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
   const rightSnapInputRef = useRef<HTMLInputElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
   const displayMenuRef = useRef<HTMLDivElement>(null);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setLeftPathInput(leftVfs.label);
+  }, [leftVfs.label]);
+
+  useEffect(() => {
+    setRightPathInput(rightVfs.label);
+  }, [rightVfs.label]);
+
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const updateSize = () => setViewportHeight(el.clientHeight || 600);
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!displayMenuOpen) return;
@@ -287,7 +323,14 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
     } else {
       nextIdx = (currentIdx + dir + diffPaths.length) % diffPaths.length;
     }
-    setSelectedPath(diffPaths[nextIdx]);
+    const targetPath = diffPaths[nextIdx];
+    setSelectedPath(targetPath);
+    const displayIdx = flattenedDisplayList.findIndex((r) => r.relativePath === targetPath);
+    if (displayIdx >= 0 && tableScrollRef.current) {
+      const targetY = Math.max(0, displayIdx * ROW_HEIGHT - viewportHeight / 3);
+      tableScrollRef.current.scrollTop = targetY;
+      setScrollTop(targetY);
+    }
   };
 
   const flashNotice = (msg: string) => {
@@ -320,20 +363,111 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
     setCollapsed(folderPaths);
   };
 
+  const applyLoadedVfs = (
+    side: 'left' | 'right',
+    loaded: VfsRoot,
+    itemCount: number,
+    elapsedMs: number
+  ) => {
+    if (side === 'left') setLeftVfs(loaded);
+    else setRightVfs(loaded);
+    if (itemCount > 300) {
+      setCollapsed((prev) => {
+        const next = new Set(prev);
+        for (const p of collectAllFolderPaths(loaded.root)) {
+          next.add(p);
+        }
+        return next;
+      });
+    }
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0;
+      setScrollTop(0);
+    }
+    flashNotice(
+      `Loaded ${loaded.root.name} (${itemCount.toLocaleString()} items in ${Math.max(1, Math.round(elapsedMs))} ms) on ${side} side`
+    );
+  };
+
+  const loadNativePath = async (side: 'left' | 'right', dirPath: string) => {
+    const trimmed = dirPath.trim();
+    if (!trimmed) return;
+    setScanningSide(side);
+    const t0 = performance.now();
+    try {
+      const excludeFolders = filtersSuppressed ? [] : splitMaskTokens(nameFilters.excludeFolders);
+      const buffer = await scanNativeDirectoryBinary(
+        trimmed,
+        criteria.contentMode === 'crc',
+        excludeFolders
+      );
+      const { vfs: loaded, count } = buildVfsFromBinaryScan(trimmed, buffer);
+      applyLoadedVfs(side, loaded, count, performance.now() - t0);
+    } catch (err) {
+      flashNotice(`Could not scan folder: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setScanningSide(null);
+    }
+  };
+
+  const handleBrowseFolder = async (side: 'left' | 'right') => {
+    if (isTauriDesktop()) {
+      const currentPath = side === 'left' ? leftVfs.nativePath : rightVfs.nativePath;
+      const picked = await pickNativeFolder(
+        `Select ${side === 'left' ? 'Left' : 'Right'} Folder`,
+        currentPath
+      );
+      if (picked) {
+        await loadNativePath(side, picked);
+      }
+      return;
+    }
+
+    // Standalone Chromium browser: try File System Access API (no "Upload X files" prompt)
+    setScanningSide(side);
+    const t0 = performance.now();
+    try {
+      const excludeFolders = filtersSuppressed ? [] : splitMaskTokens(nameFilters.excludeFolders);
+      const result = await pickBrowserDirectoryFast(excludeFolders);
+      if (result === 'fallback') {
+        setScanningSide(null);
+        if (side === 'left') leftDirInputRef.current?.click();
+        else rightDirInputRef.current?.click();
+        return;
+      }
+      if (result) {
+        const count = countAllUniqueFiles(result.root, {
+          kind: 'folder',
+          name: '',
+          path: '',
+          modified: 0,
+          children: [],
+        });
+        applyLoadedVfs(side, result, count, performance.now() - t0);
+      }
+    } catch {
+      if (side === 'left') leftDirInputRef.current?.click();
+      else rightDirInputRef.current?.click();
+    } finally {
+      setScanningSide(null);
+    }
+  };
+
   const handleLoadDirectory = async (
     side: 'left' | 'right',
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    setScanningSide(side);
+    const t0 = performance.now();
     try {
       const loaded = await buildVfsFromFileList(files);
-      if (side === 'left') setLeftVfs(loaded);
-      else setRightVfs(loaded);
-      flashNotice(`Loaded ${loaded.label} (${files.length} files) on ${side} side`);
+      applyLoadedVfs(side, loaded, files.length, performance.now() - t0);
     } catch {
       flashNotice('Could not read selected folder.');
     } finally {
+      setScanningSide(null);
       e.target.value = '';
     }
   };
@@ -357,8 +491,19 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
     }
   };
 
-  const handleCopyToRight = () => {
+  const handleCopyToRight = async () => {
     if (!selectedRow?.left) return;
+    if (isTauriDesktop() && leftVfs.nativePath && rightVfs.nativePath) {
+      try {
+        await copyNativePath(
+          joinNativePath(leftVfs.nativePath, selectedRow.relativePath),
+          joinNativePath(rightVfs.nativePath, selectedRow.relativePath)
+        );
+      } catch (err) {
+        flashNotice(`Disk copy failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
     setRightVfs((prev) => ({
       ...prev,
       root: insertNodeAtPath(prev.root, selectedRow.relativePath, selectedRow.left!),
@@ -366,8 +511,19 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
     flashNotice(`Copied ${selectedRow.name} → Right`);
   };
 
-  const handleCopyToLeft = () => {
+  const handleCopyToLeft = async () => {
     if (!selectedRow?.right) return;
+    if (isTauriDesktop() && leftVfs.nativePath && rightVfs.nativePath) {
+      try {
+        await copyNativePath(
+          joinNativePath(rightVfs.nativePath, selectedRow.relativePath),
+          joinNativePath(leftVfs.nativePath, selectedRow.relativePath)
+        );
+      } catch (err) {
+        flashNotice(`Disk copy failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
     setLeftVfs((prev) => ({
       ...prev,
       root: insertNodeAtPath(prev.root, selectedRow.relativePath, selectedRow.right!),
@@ -375,15 +531,31 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
     flashNotice(`Copied ${selectedRow.name} ← Left`);
   };
 
-  const handleDeleteSide = (side: 'left' | 'right') => {
+  const handleDeleteSide = async (side: 'left' | 'right') => {
     if (!selectedRow) return;
     if (side === 'left' && selectedRow.left) {
+      if (isTauriDesktop() && leftVfs.nativePath) {
+        try {
+          await deleteNativePath(joinNativePath(leftVfs.nativePath, selectedRow.relativePath));
+        } catch (err) {
+          flashNotice(`Disk delete failed: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+      }
       setLeftVfs((prev) => ({
         ...prev,
         root: deleteNodeAtPath(prev.root, selectedRow.relativePath),
       }));
       flashNotice(`Deleted ${selectedRow.name} from Left`);
     } else if (side === 'right' && selectedRow.right) {
+      if (isTauriDesktop() && rightVfs.nativePath) {
+        try {
+          await deleteNativePath(joinNativePath(rightVfs.nativePath, selectedRow.relativePath));
+        } catch (err) {
+          flashNotice(`Disk delete failed: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+      }
       setRightVfs((prev) => ({
         ...prev,
         root: deleteNodeAtPath(prev.root, selectedRow.relativePath),
@@ -454,7 +626,12 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
       }
       if (e.key === 'F5') {
         e.preventDefault();
-        flashNotice('Comparison refreshed');
+        if (isTauriDesktop() && (leftVfs.nativePath || rightVfs.nativePath)) {
+          if (leftVfs.nativePath) void loadNativePath('left', leftVfs.nativePath);
+          if (rightVfs.nativePath) void loadNativePath('right', rightVfs.nativePath);
+        } else {
+          flashNotice('Comparison refreshed');
+        }
         return;
       }
       if (isTyping) return;
@@ -885,20 +1062,41 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
         </div>
       </div>
 
-      {/* Bar 2: Ultra-Slim Dual Base Folder Path Bar */}
+      {/* Bar 2: Ultra-Slim Dual Base Folder Path Bar (Editable on Desktop) */}
       <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 border-b border-slate-200 bg-white px-3 py-1 dark:border-slate-800 dark:bg-slate-950">
         {/* Left Path */}
         <div className="flex min-w-0 items-center gap-1">
-          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 dark:border-slate-800 dark:bg-slate-900">
-            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-500" />
-            <span className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
-              {leftVfs.label}
-            </span>
+          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 focus-within:border-blue-500 dark:border-slate-800 dark:bg-slate-900">
+            {scanningSide === 'left' ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600 dark:text-blue-400" />
+            ) : (
+              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-500" />
+            )}
+            <input
+              type="text"
+              value={leftPathInput}
+              readOnly={!isTauriDesktop()}
+              onChange={(e) => setLeftPathInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && isTauriDesktop()) {
+                  e.preventDefault();
+                  void loadNativePath('left', leftPathInput);
+                }
+              }}
+              placeholder="C:\path\to\left-folder"
+              title={
+                isTauriDesktop()
+                  ? 'Type or paste a folder path and press Enter, or click Browse'
+                  : leftVfs.label
+              }
+              className="min-w-0 flex-1 bg-transparent font-mono text-xs text-slate-800 focus:outline-none dark:text-slate-200"
+            />
           </div>
           <button
             type="button"
-            onClick={() => leftDirInputRef.current?.click()}
-            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+            onClick={() => void handleBrowseFolder('left')}
+            disabled={scanningSide !== null}
+            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
             title="Browse a local folder for Left pane"
             aria-label="Browse Left folder"
           >
@@ -955,16 +1153,37 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
 
         {/* Right Path */}
         <div className="flex min-w-0 items-center gap-1">
-          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 dark:border-slate-800 dark:bg-slate-900">
-            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-500" />
-            <span className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
-              {rightVfs.label}
-            </span>
+          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 focus-within:border-blue-500 dark:border-slate-800 dark:bg-slate-900">
+            {scanningSide === 'right' ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600 dark:text-blue-400" />
+            ) : (
+              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-500" />
+            )}
+            <input
+              type="text"
+              value={rightPathInput}
+              readOnly={!isTauriDesktop()}
+              onChange={(e) => setRightPathInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && isTauriDesktop()) {
+                  e.preventDefault();
+                  void loadNativePath('right', rightPathInput);
+                }
+              }}
+              placeholder="C:\path\to\right-folder"
+              title={
+                isTauriDesktop()
+                  ? 'Type or paste a folder path and press Enter, or click Browse'
+                  : rightVfs.label
+              }
+              className="min-w-0 flex-1 bg-transparent font-mono text-xs text-slate-800 focus:outline-none dark:text-slate-200"
+            />
           </div>
           <button
             type="button"
-            onClick={() => rightDirInputRef.current?.click()}
-            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+            onClick={() => void handleBrowseFolder('right')}
+            disabled={scanningSide !== null}
+            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
             title="Browse a local folder for Right pane"
             aria-label="Browse Right folder"
           >
@@ -998,9 +1217,13 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
         </div>
       </div>
 
-      {/* Synchronized Split Tree Grid */}
-      <div className="flex-1 overflow-auto">
-        <table className="w-full border-collapse text-left text-xs">
+      {/* Virtualized Synchronized Split Tree Grid (60 FPS on 100k+ rows) */}
+      <div
+        ref={tableScrollRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="flex-1 overflow-auto"
+      >
+        <table className="w-full table-fixed border-collapse text-left text-xs">
           <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-100 text-[11px] font-semibold text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
             <tr>
               <th className="w-[31%] px-3 py-1.5">Name</th>
@@ -1039,33 +1262,51 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
                 </td>
               </tr>
             ) : (
-              flattenedDisplayList.map((row) => {
-                const isSelected = selectedPath === row.relativePath;
-                const isCollapsed = collapsed.has(row.relativePath);
-                const indentPx = row.depth * 18;
-                const mixedFolder = row.kind === 'folder' && hasMixedDiffAndOrphan(row.children);
+              (() => {
+                const total = flattenedDisplayList.length;
+                const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
+                const endIdx = Math.min(
+                  total,
+                  Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN_ROWS
+                );
+                const topSpacer = startIdx * ROW_HEIGHT;
+                const bottomSpacer = Math.max(0, (total - endIdx) * ROW_HEIGHT);
+                const slice = flattenedDisplayList.slice(startIdx, endIdx);
 
                 return (
-                  <tr
-                    key={row.id}
-                    onClick={() => setSelectedPath(row.relativePath)}
-                    onDoubleClick={() => {
-                      if (row.kind === 'folder') {
-                        toggleCollapse(row.relativePath);
-                      } else {
-                        onOpenFilePair(
-                          row.left?.kind === 'file' ? row.left : undefined,
-                          row.right?.kind === 'file' ? row.right : undefined,
-                          row.relativePath
-                        );
-                      }
-                    }}
-                    className={`cursor-pointer select-none transition-colors ${
-                      isSelected
-                        ? 'bg-blue-50/90 dark:bg-blue-950/50'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-900/70'
-                    }`}
-                  >
+                  <>
+                    {topSpacer > 0 && (
+                      <tr aria-hidden="true">
+                        <td colSpan={7} style={{ height: `${topSpacer}px`, padding: 0, border: 0 }} />
+                      </tr>
+                    )}
+                    {slice.map((row) => {
+                      const isSelected = selectedPath === row.relativePath;
+                      const isCollapsed = collapsed.has(row.relativePath);
+                      const indentPx = row.depth * 18;
+                      const mixedFolder = row.kind === 'folder' && Boolean(row.hasMixedDiffOrphan);
+
+                      return (
+                        <tr
+                          key={row.id}
+                          onClick={() => setSelectedPath(row.relativePath)}
+                          onDoubleClick={() => {
+                            if (row.kind === 'folder') {
+                              toggleCollapse(row.relativePath);
+                            } else {
+                              onOpenFilePair(
+                                row.left?.kind === 'file' ? row.left : undefined,
+                                row.right?.kind === 'file' ? row.right : undefined,
+                                row.relativePath
+                              );
+                            }
+                          }}
+                          className={`h-7 cursor-pointer select-none transition-colors ${
+                            isSelected
+                              ? 'bg-blue-50/90 dark:bg-blue-950/50'
+                              : 'hover:bg-slate-50 dark:hover:bg-slate-900/70'
+                          }`}
+                        >
                     {/* Left Name */}
                     <td className="px-3 py-1">
                       {row.left ? (
@@ -1172,9 +1413,17 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
                     <td className="px-2 py-1 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                       {row.right ? formatTimestamp(row.right.modified) : ''}
                     </td>
-                  </tr>
-                );
-              })
+                      </tr>
+                    );
+                  })}
+                  {bottomSpacer > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={7} style={{ height: `${bottomSpacer}px`, padding: 0, border: 0 }} />
+                    </tr>
+                  )}
+                </>
+              );
+            })()
             )}
           </tbody>
         </table>
@@ -1183,13 +1432,21 @@ export const FolderCompareView: React.FC<FolderCompareViewProps> = ({
       {/* Compact Beyond Compare-Style Bottom Status Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-3 py-1 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 tabular-nums">
         <div className="min-w-0 truncate">
-          {notice ? (
+          {scanningSide ? (
+            <span className="font-medium text-blue-600 dark:text-blue-400">
+              Scanning {scanningSide} folder…
+            </span>
+          ) : notice ? (
             <span className="font-medium text-blue-600 dark:text-blue-400">{notice}</span>
           ) : selectedRow ? (
             <span className="font-mono">
               {selectedRow.relativePath}
-              {selectedRow.left?.kind === 'file' && ` · Left CRC ${formatCrc32(selectedRow.left.crc32)}`}
-              {selectedRow.right?.kind === 'file' && ` · Right CRC ${formatCrc32(selectedRow.right.crc32)}`}
+              {selectedRow.left?.kind === 'file' &&
+                selectedRow.left.crcComputed !== false &&
+                ` · Left CRC ${formatCrc32(selectedRow.left.crc32)}`}
+              {selectedRow.right?.kind === 'file' &&
+                selectedRow.right.crcComputed !== false &&
+                ` · Right CRC ${formatCrc32(selectedRow.right.crc32)}`}
             </span>
           ) : (
             <span>Double-click any file to open its diff viewer · Press F1 for shortcuts</span>

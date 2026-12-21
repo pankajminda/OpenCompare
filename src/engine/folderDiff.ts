@@ -15,6 +15,8 @@ import { normalizeLineForImportance } from './textDiff';
 import { detectLanguageFromFilename } from './syntax';
 import { formatBytes, formatTimestamp } from './vfs';
 
+const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
 export const EMPTY_FOLDER_FILTERS: FolderSessionFilters = {
   includeFiles: '',
   excludeFiles: '',
@@ -314,8 +316,12 @@ export function compareFilePair(
     return determineNewerOrDiff(left, right, criteria);
   }
 
-  // 3. CRC32 comparison
-  if (criteria.contentMode === 'crc') {
+  // 3. CRC32 comparison (only when CRC hashes were actually computed for both sides)
+  if (
+    criteria.contentMode === 'crc' &&
+    left.crcComputed !== false &&
+    right.crcComputed !== false
+  ) {
     if (left.crc32 === right.crc32 && left.size === right.size) {
       return 'same';
     }
@@ -354,16 +360,21 @@ function determineNewerOrDiff(
   return 'diff';
 }
 
-function aggregateFolderStatus(children: ComparedRow[]): CompareStatus {
-  if (children.length === 0) return 'same';
+function aggregateFolderInfo(children: ComparedRow[]): {
+  status: CompareStatus;
+  hasMixedDiffOrphan: boolean;
+} {
+  if (children.length === 0) return { status: 'same', hasMixedDiffOrphan: false };
   let hasDiff = false;
   let hasLeftNewer = false;
   let hasRightNewer = false;
   let hasLeftOrphan = false;
   let hasRightOrphan = false;
   let hasUnimportant = false;
+  let childMixed = false;
 
   for (const child of children) {
+    if (child.hasMixedDiffOrphan) childMixed = true;
     if (child.status === 'diff') hasDiff = true;
     else if (child.status === 'left-newer') hasLeftNewer = true;
     else if (child.status === 'right-newer') hasRightNewer = true;
@@ -372,14 +383,18 @@ function aggregateFolderStatus(children: ComparedRow[]): CompareStatus {
     else if (child.status === 'unimportant') hasUnimportant = true;
   }
 
-  if (hasDiff || (hasLeftNewer && hasRightNewer)) return 'diff';
-  if (hasLeftNewer) return 'left-newer';
-  if (hasRightNewer) return 'right-newer';
-  if (hasLeftOrphan && hasRightOrphan) return 'diff';
-  if (hasLeftOrphan) return 'left-orphan';
-  if (hasRightOrphan) return 'right-orphan';
-  if (hasUnimportant) return 'unimportant';
-  return 'same';
+  const anyDiff = hasDiff || hasLeftNewer || hasRightNewer;
+  const anyOrphan = hasLeftOrphan || hasRightOrphan;
+  const hasMixedDiffOrphan = childMixed || (anyDiff && anyOrphan);
+
+  if (hasDiff || (hasLeftNewer && hasRightNewer)) return { status: 'diff', hasMixedDiffOrphan };
+  if (hasLeftNewer) return { status: 'left-newer', hasMixedDiffOrphan };
+  if (hasRightNewer) return { status: 'right-newer', hasMixedDiffOrphan };
+  if (hasLeftOrphan && hasRightOrphan) return { status: 'diff', hasMixedDiffOrphan };
+  if (hasLeftOrphan) return { status: 'left-orphan', hasMixedDiffOrphan };
+  if (hasRightOrphan) return { status: 'right-orphan', hasMixedDiffOrphan };
+  if (hasUnimportant) return { status: 'unimportant', hasMixedDiffOrphan };
+  return { status: 'same', hasMixedDiffOrphan };
 }
 
 function collectFlatFiles(
@@ -424,7 +439,7 @@ export function compareFolders(
     rightFiles.forEach((f) => rightMap.set(keyOf(f.name), f));
 
     const allKeys = Array.from(new Set([...leftMap.keys(), ...rightMap.keys()])).sort((a, b) =>
-      a.localeCompare(b)
+      NAME_COLLATOR.compare(a, b)
     );
 
     return allKeys.map((key) => {
@@ -508,12 +523,9 @@ export function compareFolders(
         if (parsedFilter.hasActiveFilter && children.length === 0) {
           continue;
         }
+        const agg = aggregateFolderInfo(children);
         const status: CompareStatus =
-          l && r
-            ? aggregateFolderStatus(children)
-            : l
-              ? 'left-orphan'
-              : 'right-orphan';
+          l && r ? agg.status : l ? 'left-orphan' : 'right-orphan';
         rows.push({
           id: relativePath,
           relativePath,
@@ -524,6 +536,7 @@ export function compareFolders(
           right: r,
           status,
           children,
+          hasMixedDiffOrphan: Boolean(l && r && agg.hasMixedDiffOrphan),
         });
       } else {
         const status: CompareStatus =

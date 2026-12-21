@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { OpenTab, SavedSession, SessionType, VfsFile } from './engine/types';
+import { hydrateVfsFile } from './engine/vfs';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { HomeView } from './components/HomeView';
 import { FolderCompareView } from './components/FolderCompareView';
@@ -173,12 +174,17 @@ export default function App() {
     setActiveTabId(newTab.id);
   };
 
-  const handleOpenFilePair = (
+  const handleOpenFilePair = async (
     left: VfsFile | undefined,
     right: VfsFile | undefined,
     relativePath: string
   ) => {
-    const mediaKind = left?.mediaKind ?? right?.mediaKind ?? 'text';
+    const [hydratedLeft, hydratedRight] = await Promise.all([
+      left ? hydrateVfsFile(left).catch(() => left) : Promise.resolve(undefined),
+      right ? hydrateVfsFile(right).catch(() => right) : Promise.resolve(undefined),
+    ]);
+
+    const mediaKind = hydratedLeft?.mediaKind ?? hydratedRight?.mediaKind ?? 'text';
     const fileName = relativePath.split('/').pop() || relativePath;
     const typeMap: Record<VfsFile['mediaKind'], SessionType> = {
       text: 'text-compare',
@@ -192,14 +198,18 @@ export default function App() {
       id: `tab-file-${Date.now()}`,
       title: fileName,
       type: sessionType,
-      initialLeftName: left ? `Left/${relativePath}` : `(Missing) ${relativePath}`,
-      initialRightName: right ? `Right/${relativePath}` : `(Missing) ${relativePath}`,
-      initialLeftText: left?.textContent ?? '',
-      initialRightText: right?.textContent ?? '',
-      initialLeftBinary: left?.binaryContent ?? new Uint8Array(),
-      initialRightBinary: right?.binaryContent ?? new Uint8Array(),
-      initialLeftImage: left?.imageDataUrl,
-      initialRightImage: right?.imageDataUrl,
+      initialLeftName: hydratedLeft
+        ? hydratedLeft.nativePath || `Left/${relativePath}`
+        : `(Missing) ${relativePath}`,
+      initialRightName: hydratedRight
+        ? hydratedRight.nativePath || `Right/${relativePath}`
+        : `(Missing) ${relativePath}`,
+      initialLeftText: hydratedLeft?.textContent ?? '',
+      initialRightText: hydratedRight?.textContent ?? '',
+      initialLeftBinary: hydratedLeft?.binaryContent ?? new Uint8Array(),
+      initialRightBinary: hydratedRight?.binaryContent ?? new Uint8Array(),
+      initialLeftImage: hydratedLeft?.imageDataUrl,
+      initialRightImage: hydratedRight?.imageDataUrl,
     };
     setTabs((prev) => [...prev, newTab]);
     setActiveTabId(newTab.id);

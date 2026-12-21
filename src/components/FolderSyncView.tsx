@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,6 +8,7 @@ import {
   Folder,
   FolderSync,
   FolderUp,
+  Loader2,
   Play,
   RotateCcw,
   SlidersHorizontal,
@@ -32,8 +33,10 @@ import {
   computeFolderStats,
   countAllUniqueFiles,
   planSyncActions,
+  splitMaskTokens,
 } from '../engine/folderDiff';
 import {
+  buildVfsFromBinaryScan,
   buildVfsFromFileList,
   cloneVfsRoot,
   deleteNodeAtPath,
@@ -41,11 +44,23 @@ import {
   formatBytes,
   formatTimestamp,
   insertNodeAtPath,
+  pickBrowserDirectoryFast,
 } from '../engine/vfs';
+import {
+  NativeSyncOp,
+  isTauriDesktop,
+  joinNativePath,
+  pickNativeFolder,
+  scanNativeDirectoryBinary,
+  syncBatchNative,
+} from '../engine/tauriAdapter';
 import { createSampleFolderPair } from '../engine/sampleData';
 import { RulesModal, SessionSettingsTab } from './RulesModal';
 import { CompactMaskControl, NameFiltersState, extractNameFilters } from './FolderFilterBar';
 import { SaveSessionModal, SaveSessionPayload } from './SaveSessionModal';
+
+const SYNC_ROW_HEIGHT = 28;
+const SYNC_OVERSCAN = 16;
 
 interface FolderSyncViewProps {
   sessionName?: string;
@@ -84,6 +99,13 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
   const [rulesInitialTab, setRulesInitialTab] = useState<SessionSettingsTab>('comparison');
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [lastSummary, setLastSummary] = useState<string | null>(null);
+  const [scanningSide, setScanningSide] = useState<'left' | 'right' | null>(null);
+  const [leftPathInput, setLeftPathInput] = useState(initialPair.left.label);
+  const [rightPathInput, setRightPathInput] = useState(initialPair.right.label);
+  const [treeScrollTop, setTreeScrollTop] = useState(0);
+  const [treeViewportHeight, setTreeViewportHeight] = useState(420);
+  const [actionScrollTop, setActionScrollTop] = useState(0);
+  const [actionViewportHeight, setActionViewportHeight] = useState(180);
   const [criteria, setCriteria] = useState<CompareCriteria>(
     initialFilters?.criteria ?? {
       compareSize: true,
@@ -91,7 +113,7 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
       timestampToleranceSec: 2,
       ignoreDst: true,
       compareFilenameCase: false,
-      contentMode: 'crc',
+      contentMode: 'none',
     }
   );
   const [importance, setImportance] = useState<ImportanceRules>(
@@ -105,6 +127,30 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
 
   const leftDirInputRef = useRef<HTMLInputElement>(null);
   const rightDirInputRef = useRef<HTMLInputElement>(null);
+  const treeScrollRef = useRef<HTMLDivElement>(null);
+  const actionScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setLeftPathInput(leftVfs.label);
+  }, [leftVfs.label]);
+
+  useEffect(() => {
+    setRightPathInput(rightVfs.label);
+  }, [rightVfs.label]);
+
+  useEffect(() => {
+    const tEl = treeScrollRef.current;
+    const aEl = actionScrollRef.current;
+    const update = () => {
+      if (tEl) setTreeViewportHeight(tEl.clientHeight || 420);
+      if (aEl) setActionViewportHeight(aEl.clientHeight || 180);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    if (tEl) ro.observe(tEl);
+    if (aEl) ro.observe(aEl);
+    return () => ro.disconnect();
+  }, []);
 
   const filterExpr = useMemo(
     () => (filtersSuppressed ? '' : composeMaskExprFromStructured(nameFilters)),
@@ -182,41 +228,145 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
     });
   };
 
+  const loadNativePath = async (side: 'left' | 'right', dirPath: string) => {
+    const trimmed = dirPath.trim();
+    if (!trimmed) return;
+    setScanningSide(side);
+    const t0 = performance.now();
+    try {
+      const excludeFolders = filtersSuppressed ? [] : splitMaskTokens(nameFilters.excludeFolders);
+      const buffer = await scanNativeDirectoryBinary(
+        trimmed,
+        criteria.contentMode === 'crc',
+        excludeFolders
+      );
+      const { vfs: loaded, count } = buildVfsFromBinaryScan(trimmed, buffer);
+      if (side === 'left') setLeftVfs(loaded);
+      else setRightVfs(loaded);
+      setDisabledActions(new Set());
+      setLastSummary(
+        `Loaded ${loaded.root.name} (${count.toLocaleString()} items in ${Math.max(1, Math.round(performance.now() - t0))} ms).`
+      );
+    } catch (err) {
+      setLastSummary(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setScanningSide(null);
+    }
+  };
+
+  const handleBrowseFolder = async (side: 'left' | 'right') => {
+    if (isTauriDesktop()) {
+      const currentPath = side === 'left' ? leftVfs.nativePath : rightVfs.nativePath;
+      const picked = await pickNativeFolder(
+        `Select ${side === 'left' ? 'Left' : 'Right'} Folder`,
+        currentPath
+      );
+      if (picked) await loadNativePath(side, picked);
+      return;
+    }
+
+    setScanningSide(side);
+    try {
+      const excludeFolders = filtersSuppressed ? [] : splitMaskTokens(nameFilters.excludeFolders);
+      const result = await pickBrowserDirectoryFast(excludeFolders);
+      if (result === 'fallback') {
+        setScanningSide(null);
+        if (side === 'left') leftDirInputRef.current?.click();
+        else rightDirInputRef.current?.click();
+        return;
+      }
+      if (result) {
+        if (side === 'left') setLeftVfs(result);
+        else setRightVfs(result);
+        setDisabledActions(new Set());
+      }
+    } catch {
+      if (side === 'left') leftDirInputRef.current?.click();
+      else rightDirInputRef.current?.click();
+    } finally {
+      setScanningSide(null);
+    }
+  };
+
   const handleLoadDirectory = async (
     side: 'left' | 'right',
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    const loaded = await buildVfsFromFileList(files);
-    if (side === 'left') setLeftVfs(loaded);
-    else setRightVfs(loaded);
-    setDisabledActions(new Set());
-    e.target.value = '';
+    setScanningSide(side);
+    try {
+      const loaded = await buildVfsFromFileList(files);
+      if (side === 'left') setLeftVfs(loaded);
+      else setRightVfs(loaded);
+      setDisabledActions(new Set());
+    } finally {
+      setScanningSide(null);
+      e.target.value = '';
+    }
   };
 
-  const executeSync = () => {
+  const executeSync = async () => {
     if (activeActions.length === 0) return;
-    setUndoStack((prev) => [
-      ...prev.slice(-9),
-      { left: cloneVfsRoot(leftVfs), right: cloneVfsRoot(rightVfs) },
-    ]);
+    const useNativeDisk = Boolean(isTauriDesktop() && leftVfs.nativePath && rightVfs.nativePath);
+
+    if (!useNativeDisk) {
+      setUndoStack((prev) => [
+        ...prev.slice(-9),
+        { left: cloneVfsRoot(leftVfs), right: cloneVfsRoot(rightVfs) },
+      ]);
+    }
 
     let nextLeftRoot = leftVfs.root;
     let nextRightRoot = rightVfs.root;
 
-    for (const act of activeActions) {
-      if (act.action === 'copy-right' || act.action === 'overwrite-right') {
-        const src = findNodeAtPath(nextLeftRoot, act.relativePath);
-        if (src) nextRightRoot = insertNodeAtPath(nextRightRoot, act.relativePath, src);
-      } else if (act.action === 'copy-left' || act.action === 'overwrite-left') {
-        const src = findNodeAtPath(nextRightRoot, act.relativePath);
-        if (src) nextLeftRoot = insertNodeAtPath(nextLeftRoot, act.relativePath, src);
-      } else if (act.action === 'delete-right') {
-        nextRightRoot = deleteNodeAtPath(nextRightRoot, act.relativePath);
-      } else if (act.action === 'delete-left') {
-        nextLeftRoot = deleteNodeAtPath(nextLeftRoot, act.relativePath);
+    try {
+      if (useNativeDisk) {
+        const batchOps: NativeSyncOp[] = [];
+        for (const act of activeActions) {
+          if (act.action === 'copy-right' || act.action === 'overwrite-right') {
+            batchOps.push({
+              kind: 'copy',
+              src: joinNativePath(leftVfs.nativePath!, act.relativePath),
+              dst: joinNativePath(rightVfs.nativePath!, act.relativePath),
+            });
+          } else if (act.action === 'copy-left' || act.action === 'overwrite-left') {
+            batchOps.push({
+              kind: 'copy',
+              src: joinNativePath(rightVfs.nativePath!, act.relativePath),
+              dst: joinNativePath(leftVfs.nativePath!, act.relativePath),
+            });
+          } else if (act.action === 'delete-right') {
+            batchOps.push({
+              kind: 'delete',
+              dst: joinNativePath(rightVfs.nativePath!, act.relativePath),
+            });
+          } else if (act.action === 'delete-left') {
+            batchOps.push({
+              kind: 'delete',
+              dst: joinNativePath(leftVfs.nativePath!, act.relativePath),
+            });
+          }
+        }
+        await syncBatchNative(batchOps);
       }
+
+      for (const act of activeActions) {
+        if (act.action === 'copy-right' || act.action === 'overwrite-right') {
+          const src = findNodeAtPath(nextLeftRoot, act.relativePath);
+          if (src) nextRightRoot = insertNodeAtPath(nextRightRoot, act.relativePath, src);
+        } else if (act.action === 'copy-left' || act.action === 'overwrite-left') {
+          const src = findNodeAtPath(nextRightRoot, act.relativePath);
+          if (src) nextLeftRoot = insertNodeAtPath(nextLeftRoot, act.relativePath, src);
+        } else if (act.action === 'delete-right') {
+          nextRightRoot = deleteNodeAtPath(nextRightRoot, act.relativePath);
+        } else if (act.action === 'delete-left') {
+          nextLeftRoot = deleteNodeAtPath(nextLeftRoot, act.relativePath);
+        }
+      }
+    } catch (err) {
+      setLastSummary(`Sync error: ${err instanceof Error ? err.message : String(err)}`);
+      return;
     }
 
     setLeftVfs((prev) => ({ ...prev, root: nextLeftRoot }));
@@ -383,44 +533,80 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
       {/* Slim Base Paths Bar */}
       <div className="grid grid-cols-2 gap-3 border-b border-slate-200 bg-white px-3 py-1 dark:border-slate-800 dark:bg-slate-950">
         <div className="flex items-center gap-1.5">
-          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 dark:border-slate-800 dark:bg-slate-900">
-            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-            <span className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
-              {leftVfs.label}
-            </span>
+          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 focus-within:border-blue-500 dark:border-slate-800 dark:bg-slate-900">
+            {scanningSide === 'left' ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600 dark:text-blue-400" />
+            ) : (
+              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            )}
+            <input
+              type="text"
+              value={leftPathInput}
+              readOnly={!isTauriDesktop()}
+              onChange={(e) => setLeftPathInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && isTauriDesktop()) {
+                  e.preventDefault();
+                  void loadNativePath('left', leftPathInput);
+                }
+              }}
+              placeholder="C:\path\to\left-folder"
+              className="min-w-0 flex-1 bg-transparent font-mono text-xs text-slate-800 focus:outline-none dark:text-slate-200"
+            />
           </div>
           <button
             type="button"
-            onClick={() => leftDirInputRef.current?.click()}
+            disabled={scanningSide !== null}
+            onClick={() => void handleBrowseFolder('left')}
             title="Browse Left folder"
             aria-label="Browse Left folder"
-            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             <FolderUp className="h-3.5 w-3.5" />
           </button>
         </div>
         <div className="flex items-center gap-1.5">
-          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 dark:border-slate-800 dark:bg-slate-900">
-            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-            <span className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
-              {rightVfs.label}
-            </span>
+          <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 focus-within:border-blue-500 dark:border-slate-800 dark:bg-slate-900">
+            {scanningSide === 'right' ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-blue-600 dark:text-blue-400" />
+            ) : (
+              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+            )}
+            <input
+              type="text"
+              value={rightPathInput}
+              readOnly={!isTauriDesktop()}
+              onChange={(e) => setRightPathInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && isTauriDesktop()) {
+                  e.preventDefault();
+                  void loadNativePath('right', rightPathInput);
+                }
+              }}
+              placeholder="C:\path\to\right-folder"
+              className="min-w-0 flex-1 bg-transparent font-mono text-xs text-slate-800 focus:outline-none dark:text-slate-200"
+            />
           </div>
           <button
             type="button"
-            onClick={() => rightDirInputRef.current?.click()}
+            disabled={scanningSide !== null}
+            onClick={() => void handleBrowseFolder('right')}
             title="Browse Right folder"
             aria-label="Browse Right folder"
-            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             <FolderUp className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Upper Tree Preview */}
-      <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full border-collapse text-left text-xs">
+      {/* Virtualized Upper Tree Preview */}
+      <div
+        ref={treeScrollRef}
+        onScroll={(e) => setTreeScrollTop(e.currentTarget.scrollTop)}
+        className="min-h-0 flex-1 overflow-auto"
+      >
+        <table className="w-full table-fixed border-collapse text-left text-xs">
           <thead className="sticky top-0 z-10 border-b border-slate-200 bg-slate-100 text-[11px] font-semibold text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
             <tr>
               <th className="w-[33%] px-3 py-1.5">Left</th>
@@ -433,69 +619,94 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-            {flatRows.map((row) => {
-              const act = actionByPath.get(row.relativePath);
-              const indent = row.depth * 16;
-              return (
-                <tr
-                  key={row.id}
-                  onDoubleClick={() => {
-                    if (row.kind === 'file') {
-                      onOpenFilePair(
-                        row.left?.kind === 'file' ? row.left : undefined,
-                        row.right?.kind === 'file' ? row.right : undefined,
-                        row.relativePath
-                      );
-                    }
-                  }}
-                  className="cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/60"
-                >
-                  <td className="px-3 py-1.5">
-                    {row.left ? (
-                      <div
-                        className={`flex items-center gap-1.5 ${
-                          act?.action === 'delete-left'
-                            ? 'text-red-600 line-through dark:text-red-400'
-                            : 'text-slate-800 dark:text-slate-200'
-                        }`}
-                        style={{ paddingLeft: `${indent}px` }}
-                      >
-                        {row.kind === 'folder' && <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
-                        <span className="truncate">{row.left.name}</span>
-                      </div>
-                    ) : (
-                      <span className="text-slate-300 dark:text-slate-700">—</span>
-                    )}
-                  </td>
-                  <td className="px-2 py-1.5 text-right font-mono text-[11px] text-slate-500 tabular-nums">
-                    {row.left ? formatTimestamp(row.left.modified) : ''}
-                  </td>
-                  <td className="border-x border-slate-200 bg-slate-50/70 px-2 py-1.5 text-center dark:border-slate-800 dark:bg-slate-900/50">
-                    {renderSyncIcon(act)}
-                  </td>
-                  <td className="px-3 py-1.5">
-                    {row.right ? (
-                      <div
-                        className={`flex items-center gap-1.5 ${
-                          act?.action === 'delete-right'
-                            ? 'text-red-600 line-through dark:text-red-400'
-                            : 'text-slate-800 dark:text-slate-200'
-                        }`}
-                        style={{ paddingLeft: `${indent}px` }}
-                      >
-                        {row.kind === 'folder' && <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
-                        <span className="truncate">{row.right.name}</span>
-                      </div>
-                    ) : (
-                      <span className="text-slate-300 dark:text-slate-700">—</span>
-                    )}
-                  </td>
-                  <td className="px-2 py-1.5 text-right font-mono text-[11px] text-slate-500 tabular-nums">
-                    {row.right ? formatTimestamp(row.right.modified) : ''}
-                  </td>
-                </tr>
+            {(() => {
+              const total = flatRows.length;
+              const startIdx = Math.max(0, Math.floor(treeScrollTop / SYNC_ROW_HEIGHT) - SYNC_OVERSCAN);
+              const endIdx = Math.min(
+                total,
+                Math.ceil((treeScrollTop + treeViewportHeight) / SYNC_ROW_HEIGHT) + SYNC_OVERSCAN
               );
-            })}
+              const topSpacer = startIdx * SYNC_ROW_HEIGHT;
+              const bottomSpacer = Math.max(0, (total - endIdx) * SYNC_ROW_HEIGHT);
+
+              return (
+                <>
+                  {topSpacer > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={5} style={{ height: `${topSpacer}px`, padding: 0, border: 0 }} />
+                    </tr>
+                  )}
+                  {flatRows.slice(startIdx, endIdx).map((row) => {
+                    const act = actionByPath.get(row.relativePath);
+                    const indent = row.depth * 16;
+                    return (
+                      <tr
+                        key={row.id}
+                        onDoubleClick={() => {
+                          if (row.kind === 'file') {
+                            onOpenFilePair(
+                              row.left?.kind === 'file' ? row.left : undefined,
+                              row.right?.kind === 'file' ? row.right : undefined,
+                              row.relativePath
+                            );
+                          }
+                        }}
+                        className="h-7 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/60"
+                      >
+                        <td className="px-3 py-1">
+                          {row.left ? (
+                            <div
+                              className={`flex items-center gap-1.5 ${
+                                act?.action === 'delete-left'
+                                  ? 'text-red-600 line-through dark:text-red-400'
+                                  : 'text-slate-800 dark:text-slate-200'
+                              }`}
+                              style={{ paddingLeft: `${indent}px` }}
+                            >
+                              {row.kind === 'folder' && <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+                              <span className="truncate">{row.left.name}</span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-300 dark:text-slate-700">—</span>
+                          )}
+                        </td>
+                        <td className="px-2 py-1 text-right font-mono text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+                          {row.left ? formatTimestamp(row.left.modified) : ''}
+                        </td>
+                        <td className="border-x border-slate-200 bg-slate-50/70 px-2 py-1 text-center dark:border-slate-800 dark:bg-slate-900/50">
+                          {renderSyncIcon(act)}
+                        </td>
+                        <td className="px-3 py-1">
+                          {row.right ? (
+                            <div
+                              className={`flex items-center gap-1.5 ${
+                                act?.action === 'delete-right'
+                                  ? 'text-red-600 line-through dark:text-red-400'
+                                  : 'text-slate-800 dark:text-slate-200'
+                              }`}
+                              style={{ paddingLeft: `${indent}px` }}
+                            >
+                              {row.kind === 'folder' && <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+                              <span className="truncate">{row.right.name}</span>
+                            </div>
+                          ) : (
+                            <span className="text-slate-300 dark:text-slate-700">—</span>
+                          )}
+                        </td>
+                        <td className="px-2 py-1 text-right font-mono text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+                          {row.right ? formatTimestamp(row.right.modified) : ''}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {bottomSpacer > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={5} style={{ height: `${bottomSpacer}px`, padding: 0, border: 0 }} />
+                    </tr>
+                  )}
+                </>
+              );
+            })()}
           </tbody>
         </table>
       </div>
@@ -518,7 +729,11 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
           )}
         </div>
 
-        <div className="flex-1 overflow-auto bg-white dark:bg-slate-950">
+        <div
+          ref={actionScrollRef}
+          onScroll={(e) => setActionScrollTop(e.currentTarget.scrollTop)}
+          className="flex-1 overflow-auto bg-white dark:bg-slate-950"
+        >
           {plannedActions.length === 0 ? (
             <div className="flex h-full items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <CheckCircle2 className="h-4 w-4 text-emerald-600" />
@@ -527,46 +742,71 @@ export const FolderSyncView: React.FC<FolderSyncViewProps> = ({
           ) : (
             <table className="w-full border-collapse text-left text-xs">
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {plannedActions.map((act) => (
-                  <tr
-                    key={act.id}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-900/60"
-                  >
-                    <td className="w-8 px-3 py-1.5">
-                      <input
-                        type="checkbox"
-                        checked={act.enabled}
-                        disabled={act.action === 'conflict'}
-                        onChange={() => toggleAction(act.id)}
-                        className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
-                      />
-                    </td>
-                    <td className="w-32 px-2 py-1.5 font-mono text-[11px] font-semibold">
-                      <span
-                        className={
-                          act.action.startsWith('delete')
-                            ? 'text-red-600 dark:text-red-400'
-                            : act.action === 'conflict'
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : act.action.endsWith('right')
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-blue-600 dark:text-blue-400'
-                        }
-                      >
-                        {act.action.toUpperCase()}
-                      </span>
-                    </td>
-                    <td className="px-2 py-1.5 font-mono text-slate-800 dark:text-slate-200">
-                      {act.relativePath}
-                    </td>
-                    <td className="px-2 py-1.5 text-slate-500 dark:text-slate-400">
-                      {act.reason}
-                    </td>
-                    <td className="px-3 py-1.5 text-right font-mono text-[11px] text-slate-500 tabular-nums">
-                      {formatBytes(act.size)}
-                    </td>
-                  </tr>
-                ))}
+                {(() => {
+                  const total = plannedActions.length;
+                  const startIdx = Math.max(0, Math.floor(actionScrollTop / SYNC_ROW_HEIGHT) - SYNC_OVERSCAN);
+                  const endIdx = Math.min(
+                    total,
+                    Math.ceil((actionScrollTop + actionViewportHeight) / SYNC_ROW_HEIGHT) + SYNC_OVERSCAN
+                  );
+                  const topSpacer = startIdx * SYNC_ROW_HEIGHT;
+                  const bottomSpacer = Math.max(0, (total - endIdx) * SYNC_ROW_HEIGHT);
+
+                  return (
+                    <>
+                      {topSpacer > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={5} style={{ height: `${topSpacer}px`, padding: 0, border: 0 }} />
+                        </tr>
+                      )}
+                      {plannedActions.slice(startIdx, endIdx).map((act) => (
+                        <tr
+                          key={act.id}
+                          className="h-7 hover:bg-slate-50 dark:hover:bg-slate-900/60"
+                        >
+                          <td className="w-8 px-3 py-1">
+                            <input
+                              type="checkbox"
+                              checked={act.enabled}
+                              disabled={act.action === 'conflict'}
+                              onChange={() => toggleAction(act.id)}
+                              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                            />
+                          </td>
+                          <td className="w-32 px-2 py-1 font-mono text-[11px] font-semibold">
+                            <span
+                              className={
+                                act.action.startsWith('delete')
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : act.action === 'conflict'
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : act.action.endsWith('right')
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-blue-600 dark:text-blue-400'
+                              }
+                            >
+                              {act.action.toUpperCase()}
+                            </span>
+                          </td>
+                          <td className="px-2 py-1 font-mono text-slate-800 dark:text-slate-200">
+                            {act.relativePath}
+                          </td>
+                          <td className="px-2 py-1 text-slate-500 dark:text-slate-400">
+                            {act.reason}
+                          </td>
+                          <td className="px-3 py-1 text-right font-mono text-[11px] text-slate-500 tabular-nums">
+                            {formatBytes(act.size)}
+                          </td>
+                        </tr>
+                      ))}
+                      {bottomSpacer > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={5} style={{ height: `${bottomSpacer}px`, padding: 0, border: 0 }} />
+                        </tr>
+                      )}
+                    </>
+                  );
+                })()}
               </tbody>
             </table>
           )}
