@@ -1,28 +1,50 @@
-name: Build OpenCompare Windows Binary
+name: Build OpenCompare (Windows)
 
 on:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
-permissions:
-  contents: write
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  check-web:
+    name: Type-check & Build Web UI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Type-check TypeScript
+        run: npm run lint
+
+      - name: Build production web bundle
+        run: npm run build
+
   build-windows:
+    name: Compile Windows (.exe & .msi)
+    needs: check-web
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: 22
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -33,26 +55,17 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm install
 
-      - name: Type-check and build web UI
-        run: npm run build
+      - name: Build Windows NSIS (.exe) & MSI (.msi) installers
+        run: npm run tauri:build
 
-      - name: Build Windows NSIS (.exe) & MSI installers via Tauri v2
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__
-          releaseName: 'OpenCompare v__VERSION__'
-          releaseBody: 'Automated Windows build of OpenCompare (PolyForm Noncommercial 1.0.0 — Copyright Pankaj Minda).'
-          releaseDraft: true
-          prerelease: false
-
-      - name: Upload Windows installer artifacts
+      - name: Upload Windows installers & portable executable
         uses: actions/upload-artifact@v4
         with:
           name: OpenCompare-Windows-x64
+          if-no-files-found: error
+          retention-days: 30
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi

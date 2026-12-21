@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "OpenCompare",
         "width": 1360,
         "height": 860,
@@ -27,6 +28,15 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "Pankaj Minda",
+    "shortDescription": "File and folder comparison, synchronization, and 3-way merge workbench.",
     "copyright": "Copyright (c) 2026 Pankaj Minda. PolyForm Noncommercial License 1.0.0.",
     "windows": {
       "webviewInstallMode": {

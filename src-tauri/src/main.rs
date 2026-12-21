@@ -20,7 +20,7 @@ pub struct NativeFileEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
-    pub modified_ms: u128,
+    pub modified_ms: u64,
     pub crc32: Option<u32>,
 }
 
@@ -70,7 +70,7 @@ fn scan_directory(base_path: String, include_crc: bool) -> Result<Vec<NativeFile
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis())
+                .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let is_dir = meta.is_dir();
             let crc32 = if include_crc && !is_dir {
@@ -113,7 +113,7 @@ fn diff_text_native(
             };
             NativeDiffLine {
                 tag: tag.to_string(),
-                value: change.to_string(),
+                value: change.value().to_string(),
             }
         })
         .collect()
